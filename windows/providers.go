@@ -1,0 +1,378 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Providers:
+//   claude: Claude Code headless with the user's own claude.ai login (no API key)
+//   openai / gemini / openrouter: OpenAI-compatible APIs with the user's key
+//   custom: any OpenAI-compatible endpoint added on this machine (providers.json + secret store)
+
+type Provider struct {
+	ID           string
+	Title        string
+	BaseURL      string
+	KeyURL       string
+	DefaultModel string
+	Pinned       []string
+	Custom       bool
+}
+
+var (
+	pClaude     = Provider{ID: "claude", Title: "Claude (subscription via Claude Code)", DefaultModel: "sonnet"}
+	pOpenAI     = Provider{ID: "openai", Title: "OpenAI", BaseURL: "https://api.openai.com/v1", KeyURL: "https://platform.openai.com/api-keys", DefaultModel: "gpt-4o"}
+	pGemini     = Provider{ID: "gemini", Title: "Google Gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", KeyURL: "https://aistudio.google.com/apikey", DefaultModel: "gemini-2.5-flash"}
+	pOpenRouter = Provider{ID: "openrouter", Title: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1", KeyURL: "https://openrouter.ai/keys", DefaultModel: "openrouter/auto"}
+	builtins    = []Provider{pClaude, pOpenAI, pGemini, pOpenRouter}
+)
+
+func allProviders() []Provider {
+	list := append([]Provider{}, builtins...)
+	for _, c := range loadCustomProviders() {
+		list = append(list, c.provider())
+	}
+	return list
+}
+
+func findProvider(id string) (Provider, bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	switch id {
+	case "google":
+		id = "gemini"
+	case "anthropic":
+		id = "claude"
+	}
+	for _, p := range allProviders() {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return Provider{}, false
+}
+
+// apiBase honours CLAUDELINE_<ID>_BASE_URL (proxies, local servers, tests).
+func (p Provider) apiBase() string {
+	env := "CLAUDELINE_" + strings.ToUpper(strings.ReplaceAll(p.ID, "-", "_")) + "_BASE_URL"
+	if v := os.Getenv(env); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return p.BaseURL
+}
+
+func apiKey(p Provider) (string, bool) {
+	envs := map[string]string{"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+	if e, ok := envs[p.ID]; ok {
+		if v := os.Getenv(e); v != "" {
+			return v, true
+		}
+	}
+	return secretLoad(p.ID)
+}
+
+func isConnected(p Provider) bool {
+	if p.ID == "claude" {
+		return claudeLoggedIn(false)
+	}
+	_, ok := apiKey(p)
+	return ok
+}
+
+// MARK: custom providers
+
+type CustomProviderConfig struct {
+	ID      string   `json:"id"`
+	Title   string   `json:"title"`
+	BaseURL string   `json:"baseURL"`
+	Models  []string `json:"models"`
+}
+
+func (c CustomProviderConfig) provider() Provider {
+	def := ""
+	if len(c.Models) > 0 {
+		def = c.Models[0]
+	}
+	return Provider{ID: c.ID, Title: c.Title, BaseURL: c.BaseURL, DefaultModel: def, Pinned: c.Models, Custom: true}
+}
+
+func customProvidersPath() string { return filepath.Join(configDir(), "providers.json") }
+
+func loadCustomProviders() []CustomProviderConfig {
+	var list []CustomProviderConfig
+	if data, err := os.ReadFile(customProvidersPath()); err == nil {
+		json.Unmarshal(data, &list)
+	}
+	return list
+}
+
+func saveCustomProviders(list []CustomProviderConfig) error {
+	os.MkdirAll(configDir(), 0o700)
+	data, _ := json.MarshalIndent(list, "", "  ")
+	return writeFileAtomic(customProvidersPath(), data, 0o600)
+}
+
+// normalizeBaseURL accepts …/v1 or a full …/chat/completions URL and returns the base.
+func normalizeBaseURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	for _, suf := range []string{"/chat/completions", "/chat/completion", "/completions", "/models"} {
+		s = strings.TrimSuffix(s, suf)
+	}
+	s = strings.TrimRight(s, "/")
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return "", false
+	}
+	return s, true
+}
+
+var idCleanRE = regexp.MustCompile(`[^a-z0-9-]`)
+
+func addCustomProvider(name, baseURL, key string, models []string) (CustomProviderConfig, error) {
+	id := idCleanRE.ReplaceAllString(strings.ToLower(name), "-")
+	for _, b := range builtins {
+		if b.ID == id {
+			return CustomProviderConfig{}, fmt.Errorf("pick a name other than claude, openai, gemini, openrouter")
+		}
+	}
+	if id == "" {
+		return CustomProviderConfig{}, fmt.Errorf("name is empty")
+	}
+	base, ok := normalizeBaseURL(baseURL)
+	if !ok {
+		return CustomProviderConfig{}, fmt.Errorf("not a valid URL: %s", baseURL)
+	}
+	if err := secretSave(id, key); err != nil {
+		return CustomProviderConfig{}, fmt.Errorf("could not save the key to %s: %v", secretStoreName, err)
+	}
+	var list []CustomProviderConfig
+	for _, c := range loadCustomProviders() {
+		if c.ID != id {
+			list = append(list, c)
+		}
+	}
+	entry := CustomProviderConfig{ID: id, Title: name, BaseURL: base, Models: models}
+	list = append(list, entry)
+	return entry, saveCustomProviders(list)
+}
+
+func removeCustomProvider(id string) (bool, error) {
+	list := loadCustomProviders()
+	var kept []CustomProviderConfig
+	for _, c := range list {
+		if c.ID != id {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) == len(list) {
+		return false, nil
+	}
+	secretDelete(id)
+	return true, saveCustomProviders(kept)
+}
+
+// MARK: models
+
+var claudeModels = []string{"opus", "sonnet", "haiku", "opusplan"}
+
+// seenClaudeModels: full Claude model ids actually used on this PC (Claude Code transcripts,
+// last 60 days), newest first. Real ids only.
+func seenClaudeModels() []string {
+	home, _ := os.UserHomeDir()
+	roots := []string{filepath.Join(home, ".claude", "projects"), filepath.Join(claudeConfigDir(), "projects")}
+	cutoff := time.Now().AddDate(0, 0, -60)
+	marker := []byte(`"model":"claude-`)
+	found := map[string]time.Time{}
+	for _, root := range roots {
+		filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+				return nil
+			}
+			info, e := d.Info()
+			if e != nil || info.ModTime().Before(cutoff) {
+				return nil
+			}
+			data, e := os.ReadFile(path)
+			if e != nil {
+				return nil
+			}
+			for {
+				i := bytes.Index(data, marker)
+				if i < 0 {
+					break
+				}
+				rest := data[i+len(marker)-len("claude-"):]
+				j := bytes.IndexByte(rest, '"')
+				if j < 0 {
+					break
+				}
+				if id := string(rest[:j]); len(id) < 60 && info.ModTime().After(found[id]) {
+					found[id] = info.ModTime()
+				}
+				data = rest[j:]
+			}
+			return nil
+		})
+	}
+	ids := make([]string, 0, len(found))
+	for id := range found {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(a, b int) bool { return found[ids[a]].After(found[ids[b]]) })
+	return ids
+}
+
+func listModels(ctx context.Context, p Provider) ([]string, error) {
+	if p.ID == "claude" {
+		list := append([]string{}, claudeModels...)
+		for _, id := range seenClaudeModels() {
+			if !contains(list, id) {
+				list = append(list, id)
+			}
+		}
+		return list, nil
+	}
+	key, ok := apiKey(p)
+	if !ok {
+		return nil, fmt.Errorf("%s not connected — /login %s", p.Title, p.ID)
+	}
+	ids, err := fetchModelIDs(ctx, p, key)
+	if err != nil {
+		// Custom endpoints often lack /models; their saved models still work.
+		if len(p.Pinned) == 0 {
+			return nil, err
+		}
+		ids = nil
+	}
+	if p.ID == "gemini" {
+		for i := range ids {
+			ids[i] = strings.TrimPrefix(ids[i], "models/")
+		}
+	}
+	if p.ID == "openai" {
+		skip := []string{"embedding", "tts", "whisper", "dall-e", "image", "audio", "realtime", "transcribe", "moderation", "davinci", "babbage", "search", "sora"}
+		var kept []string
+	next:
+		for _, id := range ids {
+			for _, s := range skip {
+				if strings.Contains(id, s) {
+					continue next
+				}
+			}
+			kept = append(kept, id)
+		}
+		ids = kept
+	}
+	sort.Strings(ids)
+	result := append([]string{}, p.Pinned...)
+	for _, id := range ids {
+		if !contains(p.Pinned, id) {
+			result = append(result, id)
+		}
+	}
+	return result, nil
+}
+
+func fetchModelIDs(ctx context.Context, p Provider, key string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", p.apiBase()+"/models", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %s", p.Title, friendlyErr(err))
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("%s /models returned HTTP %d: %s", p.Title, resp.StatusCode, apiErrorMessage(body))
+	}
+	var obj struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &obj) != nil {
+		return nil, fmt.Errorf("%s /models returned an unexpected response", p.Title)
+	}
+	ids := make([]string, 0, len(obj.Data))
+	for _, d := range obj.Data {
+		if d.ID != "" {
+			ids = append(ids, d.ID)
+		}
+	}
+	return ids, nil
+}
+
+// displayModelName: "glm-5.3-flash" → "GLM 5.3 Flash", "kimi-k2-pro" → "Kimi K2 Pro".
+func displayModelName(id string) string {
+	acronyms := map[string]bool{"glm": true, "gpt": true, "ai": true, "llm": true, "qwq": true, "r1": true, "v3": true, "o1": true, "o3": true, "o4": true}
+	base := id
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	parts := strings.FieldsFunc(base, func(r rune) bool { return r == '-' || r == '_' })
+	for i, s := range parts {
+		switch {
+		case acronyms[strings.ToLower(s)]:
+			parts[i] = strings.ToUpper(s)
+		case s != "" && s[0] >= '0' && s[0] <= '9':
+		case len(s) <= 2 && strings.ContainsAny(s, "0123456789"):
+			parts[i] = strings.ToUpper(s)
+		case s != "":
+			parts[i] = strings.ToUpper(s[:1]) + s[1:]
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+var claudeNotes = map[string]string{
+	"opus": "Claude Opus (latest) · most capable", "sonnet": "Claude Sonnet (latest) · fast + smart",
+	"haiku": "Claude Haiku (latest) · fastest", "opusplan": "Opus plans, Sonnet codes",
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// friendlyErr turns Go's network errors into one readable line.
+func friendlyErr(err error) string {
+	var dns *net.DNSError
+	var opErr *net.OpError
+	switch {
+	case errors.As(err, &dns):
+		return "can't reach " + dns.Name + ": the name doesn't resolve (service down, wrong URL, or blocked on this network)"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "the server didn't answer in time"
+	case errors.As(err, &opErr) && opErr.Op == "dial":
+		return "couldn't connect: " + opErr.Err.Error()
+	}
+	return err.Error()
+}

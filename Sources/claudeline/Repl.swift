@@ -188,15 +188,20 @@ final class Repl {
             return true
         }
         print(c("\n  Sign in to use claudeline. Each person signs in with their own account.", "1"))
-        await login("")
-        guard let p = Provider.allCases.first(where: isConnected) else {
-            print(c("  not signed in — bye", "90"))
-            return false
+        // A cancelled or failed sign-in brings the choice back; Esc in the list quits.
+        while true {
+            guard await login("") else {
+                print(c("  not signed in — bye", "90"))
+                return false
+            }
+            if let p = Provider.allCases.first(where: isConnected) {
+                provider = p
+                model = config.models[p.rawValue] ?? p.defaultModel
+                rebuild()
+                return true
+            }
+            print(c("  not signed in yet — choose again, or Esc to quit", "33"))
         }
-        provider = p
-        model = config.models[p.rawValue] ?? p.defaultModel
-        rebuild()
-        return true
     }
 
     /// Returns false to quit.
@@ -389,23 +394,28 @@ final class Repl {
         Provider(rawValue: s.lowercased()) ?? (s.lowercased() == "google" ? .gemini : s.lowercased() == "anthropic" ? .claude : nil)
     }
 
-    private func login(_ arg: String) async {
+    /// Signs in to a provider. Returns false only when the user backs out of the provider list.
+    @discardableResult
+    private func login(_ arg: String) async -> Bool {
         let target: Provider
         if arg.isEmpty {
             let rows = Provider.allCases.map { (isConnected($0) ? "● " : "○ ") + $0.title }
-            guard let i = pickList(title: "Sign in", rows: rows) else { return }
+            guard let i = pickList(title: "Sign in", rows: rows) else { return false }
             target = Provider.allCases[i]
         } else {
-            guard let p = parseProvider(arg) else { print(c("  unknown provider: \(arg)", "31")); return }
+            guard let p = parseProvider(arg) else { print(c("  unknown provider: \(arg)", "31")); return true }
             target = p
         }
 
         if target == .claude {
             print(c("  Opening Claude sign-in in your browser — log in with your own Claude account…", "90"))
-            guard runClaudeLogin() else { print(c("  ✗ sign-in cancelled or failed", "31")); return }
-            guard claudeLoggedIn(refresh: true) else { print(c("  ✗ sign-in didn't complete", "31")); return }
-            _ = await cmdAccount()
-            return
+            if runClaudeLogin(), claudeLoggedIn(refresh: true) {
+                _ = await cmdAccount()
+            } else {
+                _ = claudeLoggedIn(refresh: true)
+                print(c("  ✗ not signed in to Claude — you're back in claudeline", "31"))
+            }
+            return true
         }
 
         if !target.keyURL.isEmpty {
@@ -413,9 +423,9 @@ final class Repl {
             _ = runInteractive("/usr/bin/open", [target.keyURL])
         }
         guard let key = readSecret("  paste \(target.title) API key: "), !key.isEmpty else {
-            print(c("  cancelled", "90")); return
+            print(c("  cancelled", "90")); return true
         }
-        guard Keychain.save(key, for: target.rawValue) else { print(c("  ✗ could not save to Keychain", "31")); return }
+        guard Keychain.save(key, for: target.rawValue) else { print(c("  ✗ could not save to Keychain", "31")); return true }
         do {
             let models = try await listModels(target)
             print(c("  ● connected \(target.title) — \(models.count) models available", "32"))
@@ -423,6 +433,7 @@ final class Repl {
             Keychain.delete(target.rawValue)
             print(c("  ✗ key rejected: \(error)", "31"))
         }
+        return true
     }
 
     private func logout(_ arg: String) {

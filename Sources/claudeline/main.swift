@@ -74,16 +74,35 @@ func cmdAccount() async -> Bool {
 
 func cmdLimits() async -> Bool {
     let (state, err) = await refreshStatus()
-    if let err { FileHandle.standardError.write(Data("claudeline: \(err)\n".utf8)); return false }
-    print(c("Plan limits", "1"))
-    let windows: [(String, Window?)] = [("5-hour", state.limits?.five_hour), ("weekly", state.limits?.seven_day),
-                                        ("weekly opus", state.limits?.seven_day_opus),
-                                        ("weekly sonnet", state.limits?.seven_day_sonnet)]
-    for (name, w) in windows {
-        guard let w, let u = w.utilization else { continue }
-        print("  \(name.padding(toLength: 14, withPad: " ", startingAt: 0)) \(bar(u)) \(String(format: "%5.1f%%", u))  \(c(resetIn(w.resets_at), "90"))")
+    if let err {
+        FileHandle.standardError.write(Data("claudeline: \(err)\n".utf8))
+        printCostSummary()
+        return false
     }
+    print(c("Plan limits", "1"))
+    let windows: [(String, Window?, TimeInterval)] = [("5-hour", state.limits?.five_hour, 5 * 3600),
+                                                      ("weekly", state.limits?.seven_day, 7 * 86400),
+                                                      ("weekly opus", state.limits?.seven_day_opus, 7 * 86400),
+                                                      ("weekly sonnet", state.limits?.seven_day_sonnet, 7 * 86400)]
+    for (name, w, length) in windows {
+        guard let w, let u = w.utilization else { continue }
+        var spend = ""
+        if let reset = parseISO(w.resets_at) {
+            // What claudeline's Claude replies in this window would have cost at API prices.
+            let usd = CostLog.total(since: reset.addingTimeInterval(-length))
+            if usd > 0 { spend = String(format: " · ≈$%.2f API value", usd) }
+        }
+        print("  \(name.padding(toLength: 14, withPad: " ", startingAt: 0)) \(bar(u)) \(String(format: "%5.1f%%", u))  \(c(resetIn(w.resets_at) + spend, "90"))")
+    }
+    printCostSummary()
     return true
+}
+
+func printCostSummary() {
+    let today = CostLog.total(since: Calendar.current.startOfDay(for: Date()))
+    let week = CostLog.total(since: Date().addingTimeInterval(-7 * 86400))
+    print(c(String(format: "  API value of claudeline's Claude replies: today ≈$%.2f · 7 days ≈$%.2f", today, week), "90"))
+    print(c("  (Claude Code's estimate at API prices — a subscription isn't charged per reply)", "90"))
 }
 
 func cmdUsage(days: Int, root: URL = claudeProjectsDir, title: String? = nil) {

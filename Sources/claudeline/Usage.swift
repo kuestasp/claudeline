@@ -79,3 +79,37 @@ func lastActivity(in dir: URL) -> Date? {
         .compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
         .max()
 }
+
+// MARK: - Cost log
+
+/// Per-reply cost that Claude Code reports (`total_cost_usd`, API-price equivalent), kept so
+/// claudeline can show spend per limit window. Local file; one JSON line per reply.
+enum CostLog {
+    static let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/claudeline/costs.jsonl")
+
+    static func record(model: String, usd: Double) {
+        let line = String(format: "{\"t\":%.0f,\"model\":\"%@\",\"usd\":%.6f}\n",
+                          Date().timeIntervalSince1970, model.replacingOccurrences(of: "\"", with: ""), usd)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile()
+            h.write(Data(line.utf8))
+            try? h.close()
+        } else {
+            try? Data(line.utf8).write(to: url)
+        }
+    }
+
+    static func total(since: Date) -> Double {
+        guard let data = try? Data(contentsOf: url) else { return 0 }
+        var sum = 0.0
+        for line in data.split(separator: UInt8(ascii: "\n")) {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let t = obj["t"] as? Double, let usd = obj["usd"] as? Double,
+                  t >= since.timeIntervalSince1970 else { continue }
+            sum += usd
+        }
+        return sum
+    }
+}

@@ -58,50 +58,99 @@ func runClaudeLogin() -> Bool {
     // A set $BROWSER changes how Claude Code launches the sign-in page and bypasses `open`.
     env["BROWSER"] = nil
 
-    let out = Pipe()
+    let out = Pipe(), input = Pipe()
     let writeFD = out.fileHandleForWriting.fileDescriptor
     let readFD = out.fileHandleForReading.fileDescriptor
-    // Foreground group so the "paste code" prompt can read the terminal without being stopped.
+    // Claude Code gets a pipe as stdin; claudeline keeps the keyboard so Esc / ctrl-c always work
+    // and forwards a pasted code (the browser's fallback flow) when Enter is pressed.
     guard let pid = spawnForeground(exe, ["auth", "login", "--claudeai"], env: env,
-                                    stdoutFD: writeFD, closeInChild: [readFD, writeFD]) else {
+                                    stdinFD: input.fileHandleForReading.fileDescriptor, stdoutFD: writeFD,
+                                    closeInChild: [readFD, writeFD, input.fileHandleForWriting.fileDescriptor]) else {
         print(c("  ✗ could not start claude", "31"))
         return false
     }
     try? out.fileHandleForWriting.close()   // parent keeps only the read end, so EOF arrives on exit
+    try? input.fileHandleForReading.close()
 
-    // Forward Claude Code's output, minus its fallback link.
+    // Forward Claude Code's output, minus its fallback link and its own paste prompt.
     let done = DispatchSemaphore(value: 0)
     DispatchQueue(label: "claudeline.login").async {
         let handle = out.fileHandleForReading
         while case let chunk = handle.availableData, !chunk.isEmpty {
             let text = String(decoding: chunk, as: UTF8.self)
             let kept = text.components(separatedBy: "\n").filter {
-                !$0.contains("/oauth/authorize") && !$0.contains("If the browser didn't open") && !$0.contains("Opening browser")
-            }.joined(separator: "\n")
-            if !kept.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                FileHandle.standardOutput.write(Data(("  " + kept).utf8))
-            }
+                !$0.contains("/oauth/authorize") && !$0.contains("If the browser didn't open")
+                    && !$0.contains("Opening browser") && !$0.contains("Paste code here")
+            }.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            for line in kept { FileHandle.standardOutput.write(Data("\r  \(line)\n".utf8)) }
         }
         done.signal()
     }
 
-    var shown = false
-    let status = waitForeground(pid) {
-        guard !shown, let raw = try? String(contentsOf: urlLog, encoding: .utf8),
-              let url = raw.split(separator: "\n").first.map(String.init), url.hasPrefix("http") else { return }
-        shown = true
-        let opened = runQuiet("/usr/bin/open", [url]) == 0
-        runQuiet("/bin/sh", ["-c", "printf '%s' \"$1\" | pbcopy", "sh", url])
-        // OSC 8 hyperlink: clickable in Terminal.app, iTerm2, Warp, Ghostty, kitty.
-        let link = "\u{1B}]8;;\(url)\u{1B}\\\u{1B}[1;4;38;5;173mSign in to Claude\u{1B}[0m\u{1B}]8;;\u{1B}\\"
-        print(opened ? c("\r  ✓ opened your browser — finish signing in there", "32")
-                     : c("\r  ✗ couldn't open your browser automatically", "33"))
-        print("  ➜ " + link + c("  (cmd-click it, or paste — the full link is on your clipboard)", "90"))
-        print(c("  waiting for you to finish in the browser… (ctrl-c to cancel)", "90"))
+    // Raw keyboard with a 0.2s read timeout, so the loop can also watch the child and the clock.
+    var original = termios()
+    let isTTY = tcgetattr(STDIN_FILENO, &original) == 0
+    if isTTY {
+        var raw = original
+        raw.c_lflag &= ~tcflag_t(ECHO | ICANON | ISIG)
+        withUnsafeMutableBytes(of: &raw.c_cc) { cc in cc[Int(VMIN)] = 0; cc[Int(VTIME)] = 2 }
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw)
+    }
+    defer { if isTTY { tcsetattr(STDIN_FILENO, TCSANOW, &original) } }
+
+    var shown = false, cancelled = false, timedOut = false
+    var typed = ""
+    var status: Int32 = 0
+    let started = Date()
+    let codePrompt = c("  code (only if the browser shows one) › ", "90")
+    while true {
+        var raw: Int32 = 0
+        if waitpid(pid, &raw, WNOHANG) == pid {
+            status = (raw & 0x7f) == 0 ? (raw >> 8) & 0xff : 128 + (raw & 0x7f)
+            break
+        }
+        if !timedOut, Date().timeIntervalSince(started) > 300 {
+            timedOut = true
+            kill(pid, SIGKILL)   // Claude Code ignores SIGTERM while waiting for the browser
+        }
+        if !shown, let rawURL = try? String(contentsOf: urlLog, encoding: .utf8),
+           let url = rawURL.split(separator: "\n").first.map(String.init), url.hasPrefix("http") {
+            shown = true
+            let opened = runQuiet("/usr/bin/open", [url]) == 0
+            runQuiet("/bin/sh", ["-c", "printf '%s' \"$1\" | pbcopy", "sh", url])
+            // OSC 8 hyperlink: clickable in Terminal.app, iTerm2, Warp, Ghostty, kitty.
+            let link = "\u{1B}]8;;\(url)\u{1B}\\\u{1B}[1;4;38;5;173mSign in to Claude\u{1B}[0m\u{1B}]8;;\u{1B}\\"
+            print(opened ? c("\r  ✓ opened your browser — finish signing in there", "32")
+                         : c("\r  ✗ couldn't open your browser automatically", "33"))
+            print("\r  ➜ " + link + c("  (cmd-click it, or paste — the full link is on your clipboard)", "90"))
+            print(c("\r  waiting for the browser… Esc or ctrl-c cancels and takes you back", "90"))
+            print(codePrompt, terminator: "")
+            fflush(stdout)
+        }
+        var b: UInt8 = 0
+        guard isTTY, read(STDIN_FILENO, &b, 1) == 1 else { continue }
+        switch b {
+        case 3, 27:                         // ctrl-c, Esc
+            if !cancelled { cancelled = true; kill(pid, SIGKILL) }
+        case 13, 10:                        // Enter: hand the code to Claude Code
+            if !typed.isEmpty {
+                input.fileHandleForWriting.write(Data((typed + "\n").utf8))
+                typed = ""
+                print("\r\n" + codePrompt, terminator: "")
+            }
+        case 127, 8:
+            if !typed.isEmpty { typed.removeLast(); print("\u{8} \u{8}", terminator: "") }
+        default:
+            if b >= 32 { typed.append(Character(UnicodeScalar(b))); print(Character(UnicodeScalar(b)), terminator: "") }
+        }
         fflush(stdout)
     }
+    try? input.fileHandleForWriting.close()
     done.wait()
-    return status == 0
+    print("")
+    if timedOut { print(c("  sign-in timed out after 5 minutes", "33")) }
+    else if cancelled { print(c("  sign-in cancelled", "33")) }
+    return status == 0 && !cancelled && !timedOut
 }
 
 /// Runs a command with no output; returns its exit status.
@@ -256,6 +305,12 @@ final class ClaudeCodeSession {
             var meta: [String] = []
             if let ms = e["duration_ms"] as? Double { meta.append(String(format: "%.1fs", ms / 1000)) }
             if let turns = e["num_turns"] as? Int { meta.append("\(turns) turn\(turns == 1 ? "" : "s")") }
+            if let cost = e["total_cost_usd"] as? Double, cost > 0 {
+                // Claude Code's own estimate of what this reply would cost at API prices.
+                // On a subscription nothing is charged; it shows how much of the plan you're using.
+                meta.append(String(format: "≈$%.4f API value", cost))
+                CostLog.record(model: model, usd: cost)
+            }
             if !meta.isEmpty { print(c("  " + meta.joined(separator: " · "), "90")) }
         default: break
         }

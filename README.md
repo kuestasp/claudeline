@@ -1,19 +1,25 @@
 # claudeline
 
-A terminal coding agent for macOS. Use Claude with your own Claude Pro/Max subscription (through Claude Code, no API key), or OpenAI, Google Gemini and OpenRouter with your own API keys.
+A terminal coding agent for **Windows** and **macOS**. Use Claude with your own Claude Pro/Max subscription (through Claude Code, no API key), or OpenAI, Google Gemini, OpenRouter and any OpenAI-compatible API with your own keys.
 
-## Platforms
+## Install on Windows
 
-**macOS only** (13 or newer, Apple Silicon or Intel). claudeline uses the macOS Keychain, Finder and Terminal APIs, so the install command stops with a message on Linux and Windows.
+Paste this into **PowerShell** (Windows 10/11, Windows Terminal recommended):
 
-## Requirements
+```powershell
+irm https://raw.githubusercontent.com/kuestasp/claudeline/main/install.ps1 | iex
+```
 
-- macOS 13+
-- Xcode Command Line Tools: `xcode-select --install`
-- Claude Code (for the Claude provider): `curl -fsSL https://claude.ai/install.sh | bash`
-- Optional: Homebrew (installs the Nerd Font used by the prompt)
+It downloads `claudeline.exe` from the latest release into `%LOCALAPPDATA%\Programs\claudeline`, adds it to your PATH, and asks before adding the prompt to your PowerShell profile. Run it again (or `claudeline update`) to update.
 
-## Install
+- Keys are stored in **Windows Credential Manager**. Settings live in `%APPDATA%\claudeline`.
+- `/projects` opens the Windows folder picker. The agent's shell tool runs **PowerShell**.
+- For the Claude provider install Claude Code: `irm https://claude.ai/install.ps1 | iex`
+- The Windows edition is in [`windows/`](windows) (Go). Every change is built and tested on Windows by GitHub Actions.
+
+## Install on macOS
+
+Requirements: macOS 13+, Xcode Command Line Tools (`xcode-select --install`), Claude Code for the Claude provider (`curl -fsSL https://claude.ai/install.sh | bash`), optionally Homebrew for the Nerd Font.
 
 Paste this into Terminal:
 
@@ -29,6 +35,8 @@ cd claudeline && ./install.sh
 ```
 
 The installer builds from source, installs `claudeline` to `~/.local/bin`, installs the MesloLGS Nerd Font, and asks before changing your shell prompt. Run the same command again to update.
+
+Linux isn't supported.
 
 ## Use
 
@@ -67,15 +75,26 @@ It asks for the API key (hidden) and stores it in your Keychain. The endpoint li
 
 ## Where data is stored
 
-Everything stays on your Mac:
+Everything stays on your computer:
 
-- `~/.config/claudeline/`: settings, saved projects, SYSTEM.md, claudeline's Claude login
-- macOS Keychain: API keys (service `claudeline`)
-- `~/Library/Caches/claudeline/`: cached plan-limit status
+| | Windows | macOS |
+|---|---|---|
+| settings, projects, SYSTEM.md, claudeline's own Claude login | `%APPDATA%\claudeline` | `~/.config/claudeline` |
+| API keys | Windows Credential Manager (`claudeline:<provider>`) | Keychain (service `claudeline`) |
 
-claudeline has no telemetry and no server of its own. Messages go directly to the provider you chose.
+claudeline has no telemetry and no server of its own. Messages go directly to the provider you chose. `/usage` shows your plan limits, when they reset, and Claude Code's estimate of what your replies would cost at API prices (subscriptions aren't charged per reply).
 
 ## Uninstall
+
+Windows (PowerShell):
+
+```powershell
+Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\claudeline", "$env:APPDATA\claudeline"
+```
+
+Then remove the `claudeline init pwsh` line from your PowerShell profile (`notepad $PROFILE`) if you added it.
+
+macOS:
 
 ```sh
 rm ~/.local/bin/claudeline

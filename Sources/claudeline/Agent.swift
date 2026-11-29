@@ -40,7 +40,8 @@ final class ChatAgent {
             if Task.isCancelled { print(c("\n  ⏹ interrupted", "33")); return }
             let reply: Reply
             do { reply = try await stream(key: key) } catch {
-                print(Task.isCancelled ? c("\n  ⏹ interrupted", "33") : c("\n  ✗ \(error)", "31"))
+                let message = error is ProviderError ? friendlyError(error) : "\(provider.title): \(friendlyError(error))"
+                print(Task.isCancelled ? c("\n  ⏹ interrupted", "33") : c("\n  ✗ \(message)", "31"))
                 // Nothing came back for this prompt: drop it so /retry or a resend doesn't duplicate it.
                 if step == 0 { messages.removeSubrange(startCount...) }
                 return
@@ -132,13 +133,6 @@ final class ChatAgent {
             return call
         }
         return reply
-    }
-
-    private func apiErrorMessage(_ body: String) -> String {
-        if let obj = try? JSONSerialization.jsonObject(with: Data(body.utf8)),
-           let dict = (obj as? [String: Any]) ?? (obj as? [[String: Any]])?.first,
-           let err = dict["error"] as? [String: Any], let msg = err["message"] as? String { return msg }
-        return String(body.prefix(300))
     }
 
     private func preview(_ json: String) -> String {

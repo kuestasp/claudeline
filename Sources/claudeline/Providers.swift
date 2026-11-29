@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 // Providers the agent can talk to.
 //  - claude: runs Claude Code headless (`claude -p`) so it uses your claude.ai subscription
@@ -133,37 +132,92 @@ func displayModelName(_ id: String) -> String {
     }.joined(separator: " ")
 }
 
+/// One readable line for network failures instead of Foundation's full NSError dump.
+func friendlyError(_ error: Error) -> String {
+    if let e = error as? ProviderError { return e.description }
+    guard let u = error as? URLError else { return error.localizedDescription }
+    let host = u.failingURL?.host ?? "the server"
+    switch u.code {
+    case .cannotFindHost, .dnsLookupFailed:
+        return "can't reach \(host): the name doesn't resolve (service down, wrong URL, or blocked on this network)"
+    case .notConnectedToInternet: return "no internet connection"
+    case .timedOut: return "\(host) didn't answer in time"
+    case .cannotConnectToHost: return "\(host) refused the connection"
+    case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate:
+        return "secure connection to \(host) failed"
+    case .cancelled: return "cancelled"
+    default: return "\(host): \(u.localizedDescription)"
+    }
+}
+
+/// The "message" from an OpenAI-style error body, or the body itself.
+func apiErrorMessage(_ body: String) -> String {
+    if let obj = try? JSONSerialization.jsonObject(with: Data(body.utf8)),
+       let dict = (obj as? [String: Any]) ?? (obj as? [[String: Any]])?.first,
+       let err = dict["error"] as? [String: Any], let msg = err["message"] as? String { return msg }
+    return String(body.prefix(300))
+}
+
+/// Full Claude model ids this Mac has actually used (from Claude Code transcripts), newest first.
+/// Real ids only — nothing guessed. Claude Code accepts them with --model.
+func seenClaudeModels() -> [String] {
+    let roots = [claudeProjectsDir, claudelineClaudeDir.appendingPathComponent("projects")]
+    let cutoff = Date().addingTimeInterval(-60 * 86400)
+    let marker = Data("\"model\":\"claude-".utf8)
+    var found: [String: Date] = [:]
+    for root in roots {
+        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+        for case let url as URL in walker where url.pathExtension == "jsonl" {
+            guard let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  mtime > cutoff, let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
+            var start = data.startIndex
+            while let r = data[start...].firstRange(of: marker) {
+                let idStart = r.upperBound - 7   // keep the "claude-" prefix
+                guard let end = data[r.upperBound...].firstIndex(of: UInt8(ascii: "\"")) else { break }
+                let id = String(decoding: data[idStart..<end], as: UTF8.self)
+                if id.count < 60, found[id].map({ $0 < mtime }) ?? true { found[id] = mtime }
+                start = end
+            }
+        }
+    }
+    return found.sorted { $0.value > $1.value }.map(\.key)
+}
+
 // MARK: - Keychain
 
+/// Keys are stored through /usr/bin/security. Items created by the claudeline binary itself are
+/// tied to that exact build, so every update would make macOS ask for Keychain access again
+/// (and block until someone clicks). The `security` tool's identity never changes.
 enum Keychain {
     static let service = "claudeline"
 
+    private static func security(_ args: [String]) -> (status: Int32, output: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return (127, "") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
     static func save(_ secret: String, for account: String) -> Bool {
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                   kSecAttrService as String: service,
-                                   kSecAttrAccount as String: account]
-        SecItemDelete(base as CFDictionary)
-        var add = base
-        add[kSecValueData as String] = Data(secret.utf8)
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        security(["add-generic-password", "-U", "-s", service, "-a", account, "-w", secret]).status == 0
     }
 
     static func load(_ account: String) -> String? {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrService as String: service,
-                                kSecAttrAccount as String: account,
-                                kSecReturnData as String: true,
-                                kSecMatchLimit as String: kSecMatchLimitOne]
-        var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let r = security(["find-generic-password", "-s", service, "-a", account, "-w"])
+        guard r.status == 0 else { return nil }
+        let value = r.output.trimmingCharacters(in: .newlines)
+        return value.isEmpty ? nil : value
     }
 
     static func delete(_ account: String) {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword,
-                       kSecAttrService as String: service,
-                       kSecAttrAccount as String: account] as CFDictionary)
+        _ = security(["delete-generic-password", "-s", service, "-a", account])
     }
 }
 
@@ -186,7 +240,8 @@ struct ProviderError: Error, CustomStringConvertible {
 func listModels(_ p: Provider) async throws -> [String] {
     if p == .claude {
         // Claude Code takes these aliases (always the latest of each family) or a full model id.
-        return ["opus", "sonnet", "haiku", "opusplan"]
+        let aliases = ["opus", "sonnet", "haiku", "opusplan"]
+        return aliases + seenClaudeModels().filter { !aliases.contains($0) }
     }
     guard let key = apiKey(for: p) else { throw ProviderError(description: "\(p.title) not connected — /login \(p.rawValue)") }
     guard let base = p.baseURL else { throw ProviderError(description: "\(p.title) has no API URL") }
@@ -199,7 +254,7 @@ func listModels(_ p: Provider) async throws -> [String] {
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else {
-            throw ProviderError(description: "\(p.title) /models returned HTTP \(code): \(String(decoding: data, as: UTF8.self).prefix(200))")
+            throw ProviderError(description: "\(p.title) /models returned HTTP \(code): \(apiErrorMessage(String(decoding: data, as: UTF8.self)))")
         }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["data"] as? [[String: Any]] else {
@@ -209,7 +264,8 @@ func listModels(_ p: Provider) async throws -> [String] {
     } catch {
         // Custom endpoints often don't implement /models; their pinned models still work.
         guard !p.pinnedModels.isEmpty else {
-            throw (error as? ProviderError) ?? ProviderError(description: "\(p.title): \(error.localizedDescription)")
+            if let e = error as? ProviderError { throw e }
+            throw ProviderError(description: "\(p.title): \(friendlyError(error))")
         }
     }
     if p == .gemini { ids = ids.map { $0.replacingOccurrences(of: "models/", with: "") } }

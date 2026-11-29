@@ -5,13 +5,14 @@ import Foundation
 // and hangs. Interactive children are spawned here with posix_spawn instead, so they stay in
 // the terminal's foreground group.
 
-/// Starts `exe` in the foreground process group. `stdoutFD`, when given, receives stdout and stderr.
-/// Ctrl-C reaches the child normally; claudeline ignores it while waiting (see `waitForeground`).
+/// Starts `exe` in the foreground process group. `stdinFD` / `stdoutFD`, when given, replace stdin
+/// and stdout+stderr. Ctrl-C reaches the child normally; claudeline ignores it while waiting.
 func spawnForeground(_ exe: String, _ args: [String], env: [String: String]? = nil,
-                     stdoutFD: Int32? = nil, closeInChild: [Int32] = []) -> pid_t? {
+                     stdinFD: Int32? = nil, stdoutFD: Int32? = nil, closeInChild: [Int32] = []) -> pid_t? {
     var actions: posix_spawn_file_actions_t?
     posix_spawn_file_actions_init(&actions)
     defer { posix_spawn_file_actions_destroy(&actions) }
+    if let fd = stdinFD { posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO) }
     if let fd = stdoutFD {
         posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO)
         posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO)

@@ -44,10 +44,10 @@ final class LineEditor {
         var raw = original
         raw.c_lflag &= ~tcflag_t(ECHO | ICANON | ISIG | IEXTEN)
         raw.c_iflag &= ~tcflag_t(IXON | ICRNL)
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw)   // TCSANOW keeps anything typed ahead
         // Bracketed paste: a multi-line paste arrives as one input instead of one message per line.
         writeOut("\u{1B}[?2004h")
-        defer { writeOut("\u{1B}[?2004l"); tcsetattr(STDIN_FILENO, TCSAFLUSH, &original) }
+        defer { writeOut("\u{1B}[?2004l"); tcsetattr(STDIN_FILENO, TCSANOW, &original) }
 
         var buffer: [Character] = []
         var cursor = 0
