@@ -14,8 +14,11 @@ die()  { print -P "%F{196}✗ $1%f" >&2; exit 1; }
 step "Checking requirements"
 [[ "$(uname)" == Darwin ]] || die "macOS only"
 command -v swift >/dev/null || die "Swift not found — run: xcode-select --install"
-command -v claude >/dev/null || [[ -x "$HOME/.local/bin/claude" ]] \
-  || die "Claude Code not found — install it first: curl -fsSL https://claude.ai/install.sh | bash"
+if ! command -v claude >/dev/null && [[ ! -x "$HOME/.local/bin/claude" ]]; then
+  print -P "  %F{214}note:%f Claude Code isn't installed — needed only for the Claude provider:"
+  echo "        curl -fsSL https://claude.ai/install.sh | bash"
+  echo "        (OpenAI, Gemini and OpenRouter work without it)"
+fi
 
 step "Building (release)"
 swift build -c release --package-path "$SRC"

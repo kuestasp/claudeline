@@ -127,16 +127,39 @@ final class Repl {
     private func send(_ prompt: String) async {
         lastPrompt = prompt
         if provider == .claude {
-            claude.send(prompt)
+            let session = claude
+            withInterrupt({ session.cancel() }) { session.send(prompt) }
             if claude.lastRefused {
                 // Usually a false positive triggered by something earlier in the conversation.
                 print(c("  Claude's safety check stopped this reply. If it was a normal request:", "33"))
                 print(c("    /retry       send the same message again in a fresh conversation", "33"))
                 print(c("    /model …     try another Claude model", "33"))
             }
-        } else {
-            await chat?.send(prompt)
+        } else if let chat {
+            let task = Task { await chat.send(prompt) }
+            await withInterruptAsync({ task.cancel() }) { await task.value }
         }
+    }
+
+    /// While `body` runs, ctrl-c calls `onInterrupt` instead of killing claudeline.
+    private func withInterrupt(_ onInterrupt: @escaping () -> Void, _ body: () -> Void) {
+        let source = installInterrupt(onInterrupt)
+        defer { source.cancel(); signal(SIGINT, SIG_DFL) }
+        body()
+    }
+
+    private func withInterruptAsync(_ onInterrupt: @escaping () -> Void, _ body: () async -> Void) async {
+        let source = installInterrupt(onInterrupt)
+        defer { source.cancel(); signal(SIGINT, SIG_DFL) }
+        await body()
+    }
+
+    private func installInterrupt(_ onInterrupt: @escaping () -> Void) -> DispatchSourceSignal {
+        signal(SIGINT, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        source.setEventHandler(handler: onInterrupt)
+        source.resume()
+        return source
     }
 
     private func projectLabel() -> String {
@@ -245,6 +268,7 @@ final class Repl {
         }
         print(c("""
 
+          ctrl-c stops a reply · paste multi-line text freely · ↑ recalls earlier messages
           claude runs Claude Code with your own claude.ai login (Pro/Max), no API key.
           openai / gemini / openrouter use API keys kept in the macOS Keychain.
         """, "90"))

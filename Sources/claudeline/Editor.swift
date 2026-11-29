@@ -45,7 +45,9 @@ final class LineEditor {
         raw.c_lflag &= ~tcflag_t(ECHO | ICANON | ISIG | IEXTEN)
         raw.c_iflag &= ~tcflag_t(IXON | ICRNL)
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
-        defer { tcsetattr(STDIN_FILENO, TCSAFLUSH, &original) }
+        // Bracketed paste: a multi-line paste arrives as one input instead of one message per line.
+        writeOut("\u{1B}[?2004h")
+        defer { writeOut("\u{1B}[?2004l"); tcsetattr(STDIN_FILENO, TCSAFLUSH, &original) }
 
         var buffer: [Character] = []
         var cursor = 0
@@ -64,7 +66,8 @@ final class LineEditor {
             // Keep the cursor visible on long input by scrolling the text horizontally.
             let room = max(10, cols - promptWidth - 1)
             let start = max(0, cursor - room + 1)
-            let shown = String(buffer[start..<min(buffer.count, start + room)])
+            // Newlines from pastes show as ⏎ so the input stays on one line.
+            let shown = String(buffer[start..<min(buffer.count, start + room)]).replacingOccurrences(of: "\n", with: "⏎")
             var out = "\r\u{1B}[J" + prompt + shown
 
             let items = showMenu ? suggestions() : []
@@ -169,6 +172,24 @@ final class LineEditor {
                 case 72: cursor = 0
                 case 70: cursor = buffer.count
                 case 51: _ = readByte(timeoutTenths: 1); if cursor < buffer.count { buffer.remove(at: cursor) } // Delete
+                case 50: // ESC [ 2 0 0 ~ starts a paste; insert everything verbatim until ESC [ 2 0 1 ~
+                    var marker: [UInt8] = []
+                    for _ in 0..<3 { if let n = readByte(timeoutTenths: 1) { marker.append(n) } }
+                    guard marker == Array("00~".utf8) else { break }
+                    var pasted: [UInt8] = []
+                    let end = Array("\u{1B}[201~".utf8)
+                    while let n = readByte(timeoutTenths: 10) {
+                        pasted.append(n)
+                        if pasted.count >= end.count, Array(pasted.suffix(end.count)) == end {
+                            pasted.removeLast(end.count)
+                            break
+                        }
+                    }
+                    let text = String(decoding: pasted, as: UTF8.self)
+                        .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                    for ch in text { buffer.insert(ch, at: cursor); cursor += 1 }
+                    selected = 0
+                    menuHidden = true
                 default: break
                 }
             default:

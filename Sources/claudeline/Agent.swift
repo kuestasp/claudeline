@@ -33,13 +33,16 @@ final class ChatAgent {
             print(c("  ✗ \(provider.title) not connected — /login \(provider.rawValue)", "31"))
             return
         }
+        let startCount = messages.count
         messages.append(["role": "user", "content": prompt])
 
-        for _ in 0..<maxSteps {
+        for step in 0..<maxSteps {
+            if Task.isCancelled { print(c("\n  ⏹ interrupted", "33")); return }
             let reply: Reply
             do { reply = try await stream(key: key) } catch {
-                print(c("\n  ✗ \(error)", "31"))
-                messages.removeLast() // drop the prompt so a retry doesn't send it twice
+                print(Task.isCancelled ? c("\n  ⏹ interrupted", "33") : c("\n  ✗ \(error)", "31"))
+                // Nothing came back for this prompt: drop it so /retry or a resend doesn't duplicate it.
+                if step == 0 { messages.removeSubrange(startCount...) }
                 return
             }
 

@@ -151,6 +151,18 @@ final class ClaudeCodeSession {
 
     func reset() { sessionID = nil }
 
+    private let lock = NSLock()
+    private var running: Process?
+    private var interrupted = false
+
+    /// Stops the reply in progress (ctrl-c). Safe to call from a signal handler queue.
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        guard let p = running, p.isRunning else { return }
+        interrupted = true
+        p.interrupt()
+    }
+
     /// Sends one prompt and streams Claude Code's reply to stdout.
     func send(_ prompt: String) {
         lastRefused = false
@@ -175,6 +187,8 @@ final class ClaudeCodeSession {
         p.standardError = err
         p.standardInput = FileHandle.nullDevice
         do { try p.run() } catch { print(c("  ✗ could not start claude: \(error.localizedDescription)", "31")); return }
+        lock.lock(); running = p; interrupted = false; lock.unlock()
+        defer { lock.lock(); running = nil; lock.unlock() }
 
         var buffer = Data()
         var midLine = false
@@ -191,7 +205,10 @@ final class ClaudeCodeSession {
         }
         p.waitUntilExit()
         if midLine { print() }
-        if p.terminationStatus != 0 {
+        lock.lock(); let wasInterrupted = interrupted; lock.unlock()
+        if wasInterrupted {
+            print(c("  ⏹ interrupted", "33"))
+        } else if p.terminationStatus != 0 {
             let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 .split(separator: "\n").filter { !$0.hasPrefix("⚠") }.suffix(3).joined(separator: "\n")
             print(c("  ✗ claude exited \(p.terminationStatus)\(msg.isEmpty ? "" : ": " + msg)", "31"))

@@ -154,6 +154,7 @@ let help = """
 
   claudeline [--yolo]           open the coding agent (Claude subscription, OpenAI, Gemini, OpenRouter)
   claudeline status             account, plan limits, today's usage
+  claudeline update             download and install the latest version
   claudeline login              sign in with your Claude account (same login as Claude Code)
   claudeline logout             sign out
   claudeline account            who you're signed in as + connection status
@@ -204,6 +205,8 @@ case "prompt":
     print(buildPrompt(cwd: cwd, lastStatus: Int(flagValue("--status") ?? "0") ?? 0), terminator: "")
 case "refresh": await refreshStatus()
 case "init": cmdInit(args.count > 1 ? args[1] : "zsh")
+case "update":
+    exit(runInteractive("/bin/zsh", ["-c", "curl -fsSL https://raw.githubusercontent.com/kuestasp/claudeline/main/get.sh | zsh"]))
 case "-h", "--help", "help": print(help)
 default: print(help); exit(2)
 }
