@@ -1,0 +1,45 @@
+name: windows
+
+on:
+  push:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: windows/go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test (on real Windows)
+        run: go test -v ./...
+      - name: Build
+        run: |
+          $env:GOARCH = "amd64"; go build -trimpath -o claudeline-windows-amd64.exe .
+          $env:GOARCH = "arm64"; go build -trimpath -o claudeline-windows-arm64.exe .
+      - name: Smoke test the exe
+        shell: pwsh
+        run: |
+          ./claudeline-windows-amd64.exe --version
+          ./claudeline-windows-amd64.exe --help
+          ./claudeline-windows-amd64.exe provider list
+          $out = ./claudeline-windows-amd64.exe init pwsh | Out-String
+          if ($out -notmatch 'function global:prompt') { throw 'init pwsh output is wrong' }
+          # Credential Manager round trip through the real Windows API
+          'test-key-123' | ./claudeline-windows-amd64.exe provider add ci-test https://example.invalid/v1 model-a
+          $list = ./claudeline-windows-amd64.exe provider list | Out-String
+          if ($list -notmatch 'ci-test.*key: set') { throw "key not stored: $list" }
+          ./claudeline-windows-amd64.exe provider remove ci-test
+          $list = ./claudeline-windows-amd64.exe provider list | Out-String
+          if ($list -match 'ci-test') { throw 'remove failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claudeline-windows
+          path: windows/claudeline-windows-*.exe
