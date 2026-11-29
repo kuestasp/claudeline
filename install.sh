@@ -51,7 +51,7 @@ else
   answer=n
   if [[ -t 0 ]]; then
     read "answer?  Install the claudeline powerline prompt + cc command into ~/.zshrc? [y/N] "
-  elif [[ -r /dev/tty ]]; then
+  elif { : < /dev/tty } 2>/dev/null; then
     read "answer?  Install the claudeline powerline prompt + cc command into ~/.zshrc? [y/N] " < /dev/tty || answer=n
   fi
   if [[ "$answer" == [yY]* ]]; then
