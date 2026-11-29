@@ -56,6 +56,8 @@ let slashCommands: [SlashCommand] = [
     .init(name: "/model", args: "[name]", help: "pick a model, or set one (openai:gpt-5 switches provider too)"),
     .init(name: "/models", args: "[provider]", help: "print every model you can use"),
     .init(name: "/provider", args: "[name]", help: "switch provider"),
+    .init(name: "/provider add", args: "[name url models…]", help: "add your own OpenAI-compatible API (stays on this Mac)"),
+    .init(name: "/provider remove", args: "<name>", help: "delete a provider you added, and its key"),
     .init(name: "/login", args: "[provider]", help: "sign in: claude via browser, others with an API key"),
     .init(name: "/logout", args: "<provider>", help: "sign out / remove a key"),
     .init(name: "/new", args: "", help: "start a fresh conversation"),
@@ -406,8 +408,10 @@ final class Repl {
             return
         }
 
-        print("  Create a key at " + c(target.keyURL, "4;36") + " (opening it now)")
-        _ = runInteractive("/usr/bin/open", [target.keyURL])
+        if !target.keyURL.isEmpty {
+            print("  Create a key at " + c(target.keyURL, "4;36") + " (opening it now)")
+            _ = runInteractive("/usr/bin/open", [target.keyURL])
+        }
         guard let key = readSecret("  paste \(target.title) API key: "), !key.isEmpty else {
             print(c("  cancelled", "90")); return
         }
@@ -422,12 +426,24 @@ final class Repl {
     }
 
     private func logout(_ arg: String) {
-        guard let p = parseProvider(arg) else { print(c("  usage: /logout <claude|openai|gemini|openrouter>", "33")); return }
+        guard let p = parseProvider(arg) else { print(c("  usage: /logout <provider>", "33")); return }
         if p == .claude { cmdLogout() } else { Keychain.delete(p.rawValue) }
         print(c("  ○ \(p.title) signed out", "90"))
     }
 
     private func switchProvider(_ arg: String) async {
+        let parts = arg.split(separator: " ").map(String.init)
+        if parts.first == "add" { await addCustomProvider(Array(parts.dropFirst())); return }
+        if parts.first == "remove" || parts.first == "rm" {
+            guard parts.count == 2 else { print(c("  usage: /provider remove <name>", "33")); return }
+            do {
+                if try CustomProviders.remove(id: parts[1]) {
+                    if provider.rawValue == parts[1] { provider = .claude; model = config.models["claude"] ?? Provider.claude.defaultModel; rebuild() }
+                    print(c("  removed \(parts[1]) and its key", "90"))
+                } else { print(c("  no custom provider named \(parts[1])", "33")) }
+            } catch { print(c("  ✗ \(error)", "31")) }
+            return
+        }
         let target: Provider
         if arg.isEmpty {
             let rows = Provider.allCases.map { (isConnected($0) ? "● " : "○ ") + $0.title }
@@ -448,6 +464,37 @@ final class Repl {
         print(c("  switched to \(target.title) · \(model)", "90"))
     }
 
+    /// `/provider add [name] [url] [model …]`: any OpenAI-compatible endpoint, stored only on this Mac.
+    private func addCustomProvider(_ args: [String]) async {
+        func ask(_ q: String) -> String {
+            print(c("  \(q) ", "1"), terminator: ""); fflush(stdout)
+            return readLine()?.trimmingCharacters(in: .whitespaces) ?? ""
+        }
+        let name = args.count > 0 ? args[0] : ask("name (e.g. myproxy):")
+        let url = args.count > 1 ? args[1] : ask("API URL (…/v1 or …/v1/chat/completions):")
+        var models = Array(args.dropFirst(2))
+        if models.isEmpty {
+            models = ask("model ids, comma-separated (blank = use the endpoint's /models list):")
+                .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        guard !name.isEmpty, !url.isEmpty, let key = readSecret("  API key (hidden): "), !key.isEmpty else {
+            print(c("  cancelled", "90")); return
+        }
+        do {
+            let entry = try CustomProviders.add(id: name, baseURL: url, key: key, models: models)
+            let p = entry.provider
+            print(c("  ✓ added \(p.rawValue) → \(entry.baseURL) (only on this Mac; key in Keychain)", "32"))
+            do {
+                let list = try await listModels(p)
+                print(c("  \(list.count) models: \(list.prefix(8).joined(separator: ", "))\(list.count > 8 ? ", …" : "")", "90"))
+            } catch {
+                print(c("  couldn't list models yet: \(error)", "33"))
+            }
+        } catch {
+            print(c("  ✗ \(error)", "31"))
+        }
+    }
+
     private func chooseModel(_ arg: String) async {
         if !arg.isEmpty {
             // "provider:model" switches both.
@@ -466,8 +513,8 @@ final class Repl {
         // One list with every model from every provider; picking one switches provider too.
         struct Entry { let provider: Provider; let model: String?; let label: String }
         var entries: [Entry] = []
-        let claudeNotes = ["opus": "most capable", "sonnet": "fast + smart", "haiku": "fastest",
-                           "opusplan": "Opus plans, Sonnet codes"]
+        let claudeNotes = ["opus": "Claude Opus (latest) · most capable", "sonnet": "Claude Sonnet (latest) · fast + smart",
+                           "haiku": "Claude Haiku (latest) · fastest", "opusplan": "Opus plans, Sonnet codes"]
         print(c("  loading models…", "90"))
         for p in Provider.allCases {
             guard isConnected(p) else {
@@ -477,9 +524,9 @@ final class Repl {
             do {
                 for m in try await listModels(p) {
                     let current = p == provider && m == model
-                    let note = p == .claude ? c("  " + (claudeNotes[m] ?? ""), "90") : ""
+                    let note = p == .claude ? (claudeNotes[m] ?? "") : displayModelName(m)
                     entries.append(Entry(provider: p, model: m,
-                                         label: (current ? "● " : "  ") + padRight(p.rawValue, 11) + " " + m + note))
+                                         label: (current ? "● " : "  ") + padRight(p.rawValue, 11) + " " + padRight(m, 28) + c(note, "90")))
                 }
             } catch {
                 entries.append(Entry(provider: p, model: nil, label: c("✗ \(padRight(p.rawValue, 11)) \(error)", "31")))

@@ -2,6 +2,10 @@
 
 A terminal coding agent for macOS. Use Claude with your own Claude Pro/Max subscription (through Claude Code, no API key), or OpenAI, Google Gemini and OpenRouter with your own API keys.
 
+## Platforms
+
+**macOS only** (13 or newer, Apple Silicon or Intel). claudeline uses the macOS Keychain, Finder and Terminal APIs, so the install command stops with a message on Linux and Windows.
+
 ## Requirements
 
 - macOS 13+
@@ -50,6 +54,16 @@ Type `/` to see all commands. The main ones:
 | `/yolo` | let tools run without asking |
 
 Other commands: `claudeline status` (account, plan limits, usage), `claudeline --help`.
+
+## Your own API endpoint
+
+Any OpenAI-compatible API (a proxy, a self-hosted server, another vendor) can be added on your machine:
+
+```sh
+claudeline provider add myproxy https://example.com/v1 model-a model-b
+```
+
+It asks for the API key (hidden) and stores it in your Keychain. The endpoint lives in `~/.config/claudeline/providers.json` on your Mac only. Inside claudeline use `/provider add`. The listed models are always offered, and anything the endpoint's `/models` returns is added. `claudeline provider remove myproxy` deletes it and its key.
 
 ## Where data is stored
 

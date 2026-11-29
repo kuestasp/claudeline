@@ -155,6 +155,9 @@ let help = """
   claudeline [--yolo]           open the coding agent (Claude subscription, OpenAI, Gemini, OpenRouter)
   claudeline status             account, plan limits, today's usage
   claudeline update             download and install the latest version
+  claudeline provider add <name> <url> [model …]
+                                add an OpenAI-compatible API on this Mac (key read from stdin or prompted)
+  claudeline provider list|remove <name>
   claudeline login              sign in with your Claude account (same login as Claude Code)
   claudeline logout             sign out
   claudeline account            who you're signed in as + connection status
@@ -204,6 +207,27 @@ case "prompt":
     let cwd = flagValue("--cwd") ?? FileManager.default.currentDirectoryPath
     print(buildPrompt(cwd: cwd, lastStatus: Int(flagValue("--status") ?? "0") ?? 0), terminator: "")
 case "refresh": await refreshStatus()
+case "provider":
+    switch args.count > 1 ? args[1] : "list" {
+    case "add":
+        guard args.count >= 4 else { fail("usage: claudeline provider add <name> <url> [model …]", code: 2) }
+        let key: String?
+        if isatty(STDIN_FILENO) != 0 { key = readSecret("API key for \(args[2]) (hidden): ") }
+        else { key = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let key, !key.isEmpty else { fail("no API key given") }
+        do {
+            let entry = try CustomProviders.add(id: args[2], baseURL: args[3], key: key, models: Array(args.dropFirst(4)))
+            print("added \(entry.id) → \(entry.baseURL)\(entry.models.isEmpty ? "" : " · models: " + entry.models.joined(separator: ", "))")
+        } catch { fail("\(error)") }
+    case "remove", "rm":
+        guard args.count == 3 else { fail("usage: claudeline provider remove <name>", code: 2) }
+        do { print(try CustomProviders.remove(id: args[2]) ? "removed \(args[2])" : "no custom provider named \(args[2])") }
+        catch { fail("\(error)") }
+    default:
+        let list = CustomProviders.load()
+        if list.isEmpty { print("no custom providers — claudeline provider add <name> <url>") }
+        for p in list { print("\(p.id)  \(p.baseURL)  \(p.models.joined(separator: ", "))  key: \(Keychain.load(p.id) != nil ? "set" : "missing")") }
+    }
 case "init": cmdInit(args.count > 1 ? args[1] : "zsh")
 case "update":
     exit(runInteractive("/bin/zsh", ["-c", "curl -fsSL https://raw.githubusercontent.com/kuestasp/claudeline/main/get.sh | zsh"]))
