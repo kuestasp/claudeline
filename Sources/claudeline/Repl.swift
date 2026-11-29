@@ -1,0 +1,494 @@
+import Foundation
+
+// Interactive agent session: `claudeline` with no arguments.
+
+struct AgentConfig: Codable {
+    var provider: String = Provider.claude.rawValue
+    var models: [String: String] = [:]      // last model per provider
+    var projects: [SavedProject] = []
+
+    static let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/claudeline/config.json")
+
+    init() {}
+
+    // Fields added later must decode from older config files that lack them.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? Provider.claude.rawValue
+        models = try c.decodeIfPresent([String: String].self, forKey: .models) ?? [:]
+        projects = try c.decodeIfPresent([SavedProject].self, forKey: .projects) ?? []
+    }
+
+    static func load() -> AgentConfig {
+        guard let data = try? Data(contentsOf: url),
+              let cfg = try? JSONDecoder().decode(AgentConfig.self, from: data) else { return AgentConfig() }
+        return cfg
+    }
+
+    func save() {
+        try? FileManager.default.createDirectory(at: Self.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? enc.encode(self).write(to: Self.url, options: .atomic)
+    }
+}
+
+/// Reads a line without echoing it (for API keys).
+func readSecret(_ prompt: String) -> String? {
+    print(prompt, terminator: ""); fflush(stdout)
+    var old = termios()
+    let isTTY = tcgetattr(STDIN_FILENO, &old) == 0
+    if isTTY { var t = old; t.c_lflag &= ~tcflag_t(ECHO); tcsetattr(STDIN_FILENO, TCSAFLUSH, &t) }
+    defer { if isTTY { tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); print() } }
+    return readLine()?.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+struct SlashCommand { let name: String; let args: String; let help: String }
+
+let slashCommands: [SlashCommand] = [
+    .init(name: "/projects", args: "", help: "choose a folder in Finder or open a saved project"),
+    .init(name: "/project add", args: "[path]", help: "save a folder as a project (default: current folder)"),
+    .init(name: "/project remove", args: "[name]", help: "forget a saved project (the folder isn't touched)"),
+    .init(name: "/cd", args: "<path>", help: "change folder without saving it"),
+    .init(name: "/init", args: "", help: "write AGENTS.md for this folder with the current model"),
+    .init(name: "/agents", args: "", help: "show the AGENTS.md the agent is following"),
+    .init(name: "/system", args: "[edit|off]", help: "your own system prompt (SYSTEM.md), used with every model"),
+    .init(name: "/model", args: "[name]", help: "pick a model, or set one (openai:gpt-5 switches provider too)"),
+    .init(name: "/models", args: "[provider]", help: "print every model you can use"),
+    .init(name: "/provider", args: "[name]", help: "switch provider"),
+    .init(name: "/login", args: "[provider]", help: "sign in: claude via browser, others with an API key"),
+    .init(name: "/logout", args: "<provider>", help: "sign out / remove a key"),
+    .init(name: "/new", args: "", help: "start a fresh conversation"),
+    .init(name: "/retry", args: "", help: "resend your last message in a fresh conversation"),
+    .init(name: "/yolo", args: "", help: "toggle running tools without asking"),
+    .init(name: "/usage", args: "", help: "Claude plan limits"),
+    .init(name: "/intro", args: "", help: "replay the intro animation"),
+    .init(name: "/help", args: "", help: "this list"),
+    .init(name: "/exit", args: "", help: "quit (or ctrl-d)"),
+]
+
+final class Repl {
+    private var config = AgentConfig.load()
+    private var provider: Provider
+    private var model: String
+    private let tools: ToolRunner
+    private var claude: ClaudeCodeSession
+    private var chat: ChatAgent?
+    private var yolo: Bool
+
+    init(yolo: Bool) {
+        self.yolo = yolo
+        provider = Provider(rawValue: config.provider) ?? .claude
+        model = config.models[provider.rawValue] ?? provider.defaultModel
+        tools = ToolRunner(autoApprove: yolo)
+        claude = ClaudeCodeSession(model: model)
+        if yolo { claude.permissionMode = "bypassPermissions" }
+        rebuild()
+    }
+
+    /// Recreates the session for the current provider/model; keepHistory keeps the conversation on a model change.
+    private func rebuild(keepHistory: Bool = false) {
+        config.provider = provider.rawValue
+        config.models[provider.rawValue] = model
+        config.save()
+        if provider == .claude {
+            claude.model = model
+            if !keepHistory { claude.reset() }
+            chat = nil
+        } else if keepHistory, let chat, chat.provider == provider {
+            chat.model = model
+        } else {
+            chat = ChatAgent(provider: provider, model: model, tools: tools)
+        }
+    }
+
+    func run() async {
+        playIntro()
+        banner()
+        guard await requireLogin() else { return }
+        let editor = LineEditor(commands: slashCommands)
+        while true {
+            print()
+            let prompt = c("✻ \(provider.rawValue)", "1;38;5;173") + c(" · \(model) · \(projectLabel())", "90")
+                + (yolo ? c(" · yolo", "31") : "") + c(" ❯ ", "1;38;5;173")
+            guard let line = editor.read(prompt: prompt) else { return }   // ctrl-d
+            let input = line.trimmingCharacters(in: .whitespaces)
+            if input.isEmpty { continue }
+            if input.hasPrefix("/") {
+                if await command(input) == false { return }
+                continue
+            }
+            await send(input)
+        }
+    }
+
+    private var lastPrompt: String?
+
+    private func send(_ prompt: String) async {
+        lastPrompt = prompt
+        if provider == .claude {
+            claude.send(prompt)
+            if claude.lastRefused {
+                // Usually a false positive triggered by something earlier in the conversation.
+                print(c("  Claude's safety check stopped this reply. If it was a normal request:", "33"))
+                print(c("    /retry       send the same message again in a fresh conversation", "33"))
+                print(c("    /model …     try another Claude model", "33"))
+            }
+        } else {
+            await chat?.send(prompt)
+        }
+    }
+
+    private func projectLabel() -> String {
+        let cwd = FileManager.default.currentDirectoryPath
+        return config.projects.first { $0.path == cwd }?.name ?? abbreviatePath(cwd)
+    }
+
+    private func banner() {
+        print(c("  ✻ claudeline", "1;38;5;173") + c("  coding agent", "90"))
+        let status = Provider.allCases.map { p in
+            (isConnected(p) ? c("●", "32") : c("○", "90")) + " " + p.rawValue
+        }.joined(separator: "   ")
+        print("  " + status)
+        print(c("  type / for commands · \(projectInstructions() != nil ? "AGENTS.md loaded" : "no AGENTS.md — /init")", "90"))
+    }
+
+    /// Nobody uses claudeline without signing in with their own account.
+    private func requireLogin() async -> Bool {
+        if isConnected(provider) { return true }
+        if let other = Provider.allCases.first(where: isConnected) {
+            provider = other
+            model = config.models[other.rawValue] ?? other.defaultModel
+            rebuild()
+            return true
+        }
+        print(c("\n  Sign in to use claudeline. Each person signs in with their own account.", "1"))
+        await login("")
+        guard let p = Provider.allCases.first(where: isConnected) else {
+            print(c("  not signed in — bye", "90"))
+            return false
+        }
+        provider = p
+        model = config.models[p.rawValue] ?? p.defaultModel
+        rebuild()
+        return true
+    }
+
+    /// Returns false to quit.
+    private func command(_ input: String) async -> Bool {
+        let parts = input.split(separator: " ", maxSplits: 1).map(String.init)
+        let arg = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+        switch parts[0] {
+        case "/exit", "/quit", "/q": return false
+        case "/help": help()
+        case "/new", "/clear":
+            rebuild()
+            print(c("  new conversation", "90"))
+        case "/retry":
+            guard let prompt = lastPrompt else { print(c("  nothing to retry yet", "90")); break }
+            rebuild()
+            print(c("  new conversation · resending your last message", "90"))
+            await send(prompt)
+        case "/yolo":
+            yolo.toggle()
+            tools.autoApprove = yolo
+            claude.permissionMode = yolo ? "bypassPermissions" : "acceptEdits"
+            print(yolo ? c("  yolo on: tools run without asking", "31") : c("  yolo off: writes and commands ask first", "32"))
+        case "/login": await login(arg)
+        case "/logout": logout(arg)
+        case "/provider", "/providers": await switchProvider(arg)
+        case "/model": await chooseModel(arg)
+        case "/models": await printModels(arg)
+        case "/usage": _ = await cmdLimits()
+        case "/projects": await openProject()
+        case "/intro": playIntro()
+        case "/project": projectCommand(arg)
+        case "/cd":
+            guard !arg.isEmpty else { print(c("  usage: /cd <path>", "33")); break }
+            changeDirectory(arg)
+        case "/init": await initAgents()
+        case "/agents":
+            if let rules = projectInstructions() { print(rules) } else { print(c("  no AGENTS.md here — /init writes one", "90")) }
+        case "/system": editSystemPrompt(arg)
+        default: print(c("  unknown command — type / for the list", "33"))
+        }
+        return true
+    }
+
+    private func editSystemPrompt(_ arg: String) {
+        let url = userSystemPromptURL
+        switch arg {
+        case "edit":
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+            let editor = ProcessInfo.processInfo.environment["EDITOR"] ?? "nano"
+            _ = runInteractive("/usr/bin/env", [editor, url.path])
+            rebuild(keepHistory: provider == .claude) // Claude picks it up next message; others need a fresh system message
+            print(c(userSystemPrompt() != nil ? "  ✓ system prompt saved — used from the next message" : "  system prompt is empty", "90"))
+        case "off":
+            try? FileManager.default.removeItem(at: url)
+            rebuild(keepHistory: provider == .claude)
+            print(c("  system prompt removed", "90"))
+        default:
+            if let text = userSystemPrompt() {
+                print(c("  \(abbreviatePath(url.path)):", "90"))
+                print(text)
+            } else {
+                print(c("  no system prompt — /system edit writes one (\(abbreviatePath(url.path)))", "90"))
+            }
+        }
+    }
+
+    private func help() {
+        for cmd in slashCommands {
+            print("  " + c(padRight("\(cmd.name) \(cmd.args)", 24), "1") + "  " + cmd.help)
+        }
+        print(c("""
+
+          claude runs Claude Code with your own claude.ai login (Pro/Max), no API key.
+          openai / gemini / openrouter use API keys kept in the macOS Keychain.
+        """, "90"))
+    }
+
+    // MARK: - Projects
+
+    private func changeDirectory(_ raw: String) {
+        guard let path = resolveDirectory(raw) else { print(c("  ✗ not a folder: \(raw)", "31")); return }
+        guard FileManager.default.changeCurrentDirectoryPath(path) else { print(c("  ✗ can't open \(path)", "31")); return }
+        rebuild()
+        print(c("  📁 \(projectLabel())  ·  new conversation  ·  ", "90")
+              + c(projectInstructions() != nil ? "AGENTS.md loaded" : "no AGENTS.md — /init", "90"))
+    }
+
+    private func openProject() async {
+        let finderRow = "📂 Choose a folder in Finder…"
+        let path: String
+        if config.projects.isEmpty {
+            guard let chosen = chooseFolderInFinder() else { print(c("  no folder chosen", "90")); return }
+            path = chosen
+        } else {
+            let rows = [finderRow] + config.projects.map { padRight($0.name, 24) + "  " + c(abbreviatePath($0.path), "90") }
+            guard let i = pickList(title: "Projects", rows: rows,
+                                   search: ["finder choose folder"] + config.projects.map { "\($0.name) \($0.path)" }) else { return }
+            if i == 0 {
+                guard let chosen = chooseFolderInFinder() else { print(c("  no folder chosen", "90")); return }
+                path = chosen
+            } else {
+                let project = config.projects[i - 1]
+                guard let resolved = resolveDirectory(project.path) else {
+                    print(c("  ✗ \(project.path) no longer exists — /project remove \(project.name)", "31"))
+                    return
+                }
+                path = resolved
+            }
+        }
+        if !config.projects.contains(where: { $0.path == path }) { addProject(path) }
+        changeDirectory(path)
+
+        // New folder without instructions: offer to write AGENTS.md right away.
+        if projectInstructions() == nil {
+            print(c("  Create AGENTS.md in \(projectLabel()) now with \(provider.rawValue) · \(model)? [Y/n] ", "1"), terminator: "")
+            fflush(stdout)
+            let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? "n"
+            if answer.isEmpty || answer == "y" || answer == "yes" { await initAgents() }
+        }
+    }
+
+    /// macOS folder chooser. Returns the resolved path, or nil if cancelled.
+    private func chooseFolderInFinder() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        let start = FileManager.default.currentDirectoryPath.replacingOccurrences(of: "\"", with: "\\\"")
+        p.arguments = ["-e", "activate",
+                       "-e", "POSIX path of (choose folder with prompt \"Choose a project folder for claudeline\" default location (POSIX file \"\(start)\"))"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        print(c("  opening Finder…", "90"))
+        guard (try? p.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }   // cancelled
+        let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return resolveDirectory(raw)
+    }
+
+    private func projectCommand(_ arg: String) {
+        let parts = arg.split(separator: " ", maxSplits: 1).map(String.init)
+        let rest = parts.count > 1 ? parts[1] : ""
+        switch parts.first {
+        case "add": addProject(rest.isEmpty ? FileManager.default.currentDirectoryPath : rest)
+        case "remove", "rm":
+            let target = rest.isEmpty ? FileManager.default.currentDirectoryPath : rest
+            let before = config.projects.count
+            config.projects.removeAll { $0.name == target || $0.path == (resolveDirectory(target) ?? target) }
+            config.save()
+            print(c(before == config.projects.count ? "  no saved project matches \(target)" : "  removed \(target)", "90"))
+        default: print(c("  usage: /project add [path] · /project remove [name]", "33"))
+        }
+    }
+
+    private func addProject(_ raw: String) {
+        guard let path = resolveDirectory(raw) else { print(c("  ✗ not a folder: \(raw)", "31")); return }
+        if config.projects.contains(where: { $0.path == path }) { print(c("  already saved", "90")); return }
+        var name = (path as NSString).lastPathComponent
+        // Keep names unique so /project remove <name> is unambiguous.
+        var n = 2
+        while config.projects.contains(where: { $0.name == name }) { name = "\((path as NSString).lastPathComponent)-\(n)"; n += 1 }
+        config.projects.append(SavedProject(name: name, path: path))
+        config.projects.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        config.save()
+        print(c("  ✓ saved project \(name) → \(abbreviatePath(path))", "32"))
+    }
+
+    private func initAgents() async {
+        let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(agentsFileName)
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        print(c("  \(exists ? "updating" : "writing") AGENTS.md with \(provider.rawValue) · \(model)…", "90"))
+        let before = try? String(contentsOf: url, encoding: .utf8)
+        await send(initPrompt(exists: exists))
+        let after = try? String(contentsOf: url, encoding: .utf8)
+        if after != nil, after != before {
+            rebuild(keepHistory: true)
+            if provider != .claude { chat?.reset() } // pick up the new instructions
+            print(c("  ✓ AGENTS.md \(exists ? "updated" : "created") — the agent follows it from now on", "32"))
+        } else {
+            print(c("  AGENTS.md wasn't changed", "33"))
+        }
+    }
+
+    // MARK: - Providers and models
+
+    private func parseProvider(_ s: String) -> Provider? {
+        Provider(rawValue: s.lowercased()) ?? (s.lowercased() == "google" ? .gemini : s.lowercased() == "anthropic" ? .claude : nil)
+    }
+
+    private func login(_ arg: String) async {
+        let target: Provider
+        if arg.isEmpty {
+            let rows = Provider.allCases.map { (isConnected($0) ? "● " : "○ ") + $0.title }
+            guard let i = pickList(title: "Sign in", rows: rows) else { return }
+            target = Provider.allCases[i]
+        } else {
+            guard let p = parseProvider(arg) else { print(c("  unknown provider: \(arg)", "31")); return }
+            target = p
+        }
+
+        if target == .claude {
+            print(c("  Opening Claude sign-in in your browser — log in with your own Claude account…", "90"))
+            guard runClaudeLogin() else { print(c("  ✗ sign-in cancelled or failed", "31")); return }
+            guard claudeLoggedIn(refresh: true) else { print(c("  ✗ sign-in didn't complete", "31")); return }
+            _ = await cmdAccount()
+            return
+        }
+
+        print("  Create a key at " + c(target.keyURL, "4;36") + " (opening it now)")
+        _ = runInteractive("/usr/bin/open", [target.keyURL])
+        guard let key = readSecret("  paste \(target.title) API key: "), !key.isEmpty else {
+            print(c("  cancelled", "90")); return
+        }
+        guard Keychain.save(key, for: target.rawValue) else { print(c("  ✗ could not save to Keychain", "31")); return }
+        do {
+            let models = try await listModels(target)
+            print(c("  ● connected \(target.title) — \(models.count) models available", "32"))
+        } catch {
+            Keychain.delete(target.rawValue)
+            print(c("  ✗ key rejected: \(error)", "31"))
+        }
+    }
+
+    private func logout(_ arg: String) {
+        guard let p = parseProvider(arg) else { print(c("  usage: /logout <claude|openai|gemini|openrouter>", "33")); return }
+        if p == .claude { cmdLogout() } else { Keychain.delete(p.rawValue) }
+        print(c("  ○ \(p.title) signed out", "90"))
+    }
+
+    private func switchProvider(_ arg: String) async {
+        let target: Provider
+        if arg.isEmpty {
+            let rows = Provider.allCases.map { (isConnected($0) ? "● " : "○ ") + $0.title }
+            guard let i = pickList(title: "Provider", rows: rows, initial: Provider.allCases.firstIndex(of: provider) ?? 0) else { return }
+            target = Provider.allCases[i]
+        } else {
+            guard let p = parseProvider(arg) else { print(c("  unknown provider: \(arg)", "31")); return }
+            target = p
+        }
+        if !isConnected(target) {
+            print(c("  \(target.title) isn't connected yet", "33"))
+            await login(target.rawValue)
+            guard isConnected(target) else { return }
+        }
+        provider = target
+        model = config.models[target.rawValue] ?? target.defaultModel
+        rebuild()
+        print(c("  switched to \(target.title) · \(model)", "90"))
+    }
+
+    private func chooseModel(_ arg: String) async {
+        if !arg.isEmpty {
+            // "provider:model" switches both.
+            if let colon = arg.firstIndex(of: ":"), let p = parseProvider(String(arg[..<colon])) {
+                guard isConnected(p) else { print(c("  \(p.title) isn't connected — /login \(p.rawValue)", "33")); return }
+                provider = p
+                model = String(arg[arg.index(after: colon)...])
+                rebuild()
+            } else {
+                model = arg
+                rebuild(keepHistory: true)
+            }
+            print(c("  model: \(provider.rawValue) · \(model)", "90"))
+            return
+        }
+        // One list with every model from every provider; picking one switches provider too.
+        struct Entry { let provider: Provider; let model: String?; let label: String }
+        var entries: [Entry] = []
+        let claudeNotes = ["opus": "most capable", "sonnet": "fast + smart", "haiku": "fastest",
+                           "opusplan": "Opus plans, Sonnet codes"]
+        print(c("  loading models…", "90"))
+        for p in Provider.allCases {
+            guard isConnected(p) else {
+                entries.append(Entry(provider: p, model: nil, label: c("○ \(padRight(p.rawValue, 11)) sign in to use \(p.title) models", "90")))
+                continue
+            }
+            do {
+                for m in try await listModels(p) {
+                    let current = p == provider && m == model
+                    let note = p == .claude ? c("  " + (claudeNotes[m] ?? ""), "90") : ""
+                    entries.append(Entry(provider: p, model: m,
+                                         label: (current ? "● " : "  ") + padRight(p.rawValue, 11) + " " + m + note))
+                }
+            } catch {
+                entries.append(Entry(provider: p, model: nil, label: c("✗ \(padRight(p.rawValue, 11)) \(error)", "31")))
+            }
+        }
+        let initial = entries.firstIndex { $0.provider == provider && $0.model == model } ?? 0
+        guard let i = pickList(title: "Models", rows: entries.map(\.label),
+                               search: entries.map { "\($0.provider.rawValue) \($0.model ?? "sign in login")" },
+                               initial: initial) else { return }
+        let picked = entries[i]
+        guard let newModel = picked.model else {
+            await login(picked.provider.rawValue)
+            if isConnected(picked.provider) { await chooseModel("") }
+            return
+        }
+        let sameProvider = picked.provider == provider
+        provider = picked.provider
+        model = newModel
+        rebuild(keepHistory: sameProvider)
+        print(c("  model: \(provider.rawValue) · \(model)\(sameProvider ? "" : " · new conversation")", "90"))
+    }
+
+    private func printModels(_ arg: String) async {
+        let targets = arg.isEmpty ? Provider.allCases.filter(isConnected) : [parseProvider(arg)].compactMap { $0 }
+        guard !targets.isEmpty else { print(c("  nothing connected — /login", "33")); return }
+        for p in targets {
+            do {
+                let models = try await listModels(p)
+                print(c("  \(p.title) — \(models.count) models", "1"))
+                for m in models { print("    \(p.rawValue):\(m)") }
+            } catch {
+                print(c("  ✗ \(error)", "31"))
+            }
+        }
+    }
+}
