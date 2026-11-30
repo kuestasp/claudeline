@@ -17,6 +17,8 @@ struct Provider: Hashable {
     /// Models always offered in the picker, even if the endpoint's /models list omits them.
     let pinnedModels: [String]
     let isCustom: Bool
+    /// Speaks only the Responses API (/responses), not /chat/completions.
+    var usesResponses = false
 
     static func == (a: Provider, b: Provider) -> Bool { a.rawValue == b.rawValue }
     func hash(into h: inout Hasher) { h.combine(rawValue) }
@@ -63,11 +65,15 @@ struct CustomProviderConfig: Codable {
     var models: [String]
     /// Last model list read from the endpoint's /models, still offered when it can't be reached.
     var detected: [String]?
+    /// "responses" when the endpoint only speaks the Responses API; absent means chat completions.
+    var api: String?
 
     var provider: Provider {
         let cached = (detected ?? []).filter { !models.contains($0) }
-        return Provider(rawValue: id, title: title, defaultBaseURL: URL(string: baseURL), keyURL: "",
-                        defaultModel: models.first ?? detected?.first ?? "", pinnedModels: models + cached, isCustom: true)
+        var p = Provider(rawValue: id, title: title, defaultBaseURL: URL(string: baseURL), keyURL: "",
+                         defaultModel: models.first ?? detected?.first ?? "", pinnedModels: models + cached, isCustom: true)
+        p.usesResponses = api == "responses"
+        return p
     }
 }
 
@@ -119,6 +125,14 @@ enum CustomProviders {
         var list = load()
         guard let i = list.firstIndex(where: { $0.id == id }), list[i].detected != ids.sorted() else { return }
         list[i].detected = ids.sorted()
+        try? save(list)
+    }
+
+    /// Remembers that an endpoint wants the Responses API, so the next session goes there first.
+    static func setAPI(_ api: String, for id: String) {
+        var list = load()
+        guard let i = list.firstIndex(where: { $0.id == id }), list[i].api != api else { return }
+        list[i].api = api
         try? save(list)
     }
 
@@ -263,6 +277,28 @@ struct ProviderError: Error, CustomStringConvertible {
     var endpointMissing = false
 }
 
+/// Context window sizes some /models lists include, keyed by endpoint and model id.
+enum ContextWindows {
+    private static let lock = NSLock()
+    private static var sizes: [String: Int] = [:]
+
+    static func record(base: URL, _ list: [[String: Any]]) {
+        lock.lock(); defer { lock.unlock() }
+        for m in list {
+            guard let id = m["id"] as? String else { continue }
+            // Field names differ by server: OpenRouter, vLLM, and assorted gateways.
+            let n = ["context_length", "context_window", "max_context_length", "max_model_len"].lazy.compactMap { m[$0] as? Int }.first
+            if let n, n > 0 { sizes[base.absoluteString + " " + id.replacingOccurrences(of: "models/", with: "")] = n }
+        }
+    }
+
+    static func lookup(_ p: Provider, _ model: String) -> Int? {
+        guard let base = p.baseURL else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        return sizes[base.absoluteString + " " + model]
+    }
+}
+
 func listModels(_ p: Provider) async throws -> [String] {
     if p == .claude {
         // Claude Code takes these aliases (always the latest of each family) or a full model id.
@@ -308,6 +344,7 @@ func fetchModelIDs(base: URL, key: String, title: String) async throws -> [Strin
           let list = obj["data"] as? [[String: Any]] else {
         throw ProviderError(description: "\(title) /models returned an unexpected response", endpointMissing: true)
     }
+    ContextWindows.record(base: base, list)
     return list.compactMap { $0["id"] as? String }
 }
 

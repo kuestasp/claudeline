@@ -5,24 +5,44 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 )
+
+// One ctrl-c listener for the whole session. Subscribing per reply left gaps where Go's default
+// handling was back and a ctrl-c killed claudeline; at the prompt the editor reads ctrl-c as a key.
+var (
+	interruptOnce   sync.Once
+	interruptMu     sync.Mutex
+	interruptCancel context.CancelFunc
+)
+
+func installInterrupt() {
+	interruptOnce.Do(func() {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, os.Interrupt)
+		go func() {
+			for range ch {
+				interruptMu.Lock()
+				cancel := interruptCancel
+				interruptMu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+		}()
+	})
+}
 
 // While a reply streams, ctrl-c cancels it instead of quitting claudeline.
 func interruptibleContext() (context.Context, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, os.Interrupt)
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ch:
-			cancel()
-		case <-done:
-		}
-	}()
+	interruptMu.Lock()
+	interruptCancel = cancel
+	interruptMu.Unlock()
 	return ctx, func() {
-		signal.Stop(ch)
-		close(done)
+		interruptMu.Lock()
+		interruptCancel = nil
+		interruptMu.Unlock()
 		cancel()
 	}
 }

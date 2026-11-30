@@ -15,11 +15,12 @@ var slashCommands = []SlashCommand{
 	{"/project add", "[path]", "save a folder as a project (default: current folder)"},
 	{"/project remove", "[name]", "forget a saved project (the folder isn't touched)"},
 	{"/cd", "<path>", "change folder without saving it"},
-	{"/init", "", "write AGENTS.md for this folder with the current model"},
+	{"/init", "[ai]", "write AGENTS.md from the build files (ai: let the model write it)"},
 	{"/agents", "", "show the AGENTS.md the agent is following"},
 	{"/system", "[edit|off]", "your own system prompt (SYSTEM.md), used with every model"},
 	{"/model", "[name]", "pick a model, or set one (openai:gpt-5 switches provider too)"},
 	{"/models", "[provider]", "print every model you can use"},
+	{"/doctor", "", "check every connected provider: DNS, key, /models, a tiny completion"},
 	{"/provider", "[name]", "switch provider"},
 	{"/connect", "[url]", "add an API key — provider and models are detected for you"},
 	{"/provider remove", "<name>", "delete a provider you added, and its key"},
@@ -44,6 +45,8 @@ type Repl struct {
 	chat       *ChatAgent
 	editor     *LineEditor
 	lastPrompt string
+	// windowLookups: providers whose /models was already asked for context window sizes this session.
+	windowLookups map[string]bool
 }
 
 func newRepl(yolo bool) *Repl {
@@ -91,6 +94,7 @@ func (r *Repl) rebuild(keepHistory bool) {
 }
 
 func (r *Repl) run() {
+	installInterrupt()
 	ensureFont()
 	autoUpdate()
 	playIntro()
@@ -100,7 +104,7 @@ func (r *Repl) run() {
 	}
 	for {
 		out("\n")
-		prompt := c("✻ "+r.provider.ID, "1;38;5;173") + c(" · "+r.model+" · "+r.projectLabel(), "90")
+		prompt := c("✻ "+r.provider.ID, "1;38;5;173") + c(" · "+r.model+" · "+r.projectLabel(), "90") + r.contextLabel()
 		if r.yolo {
 			prompt += c(" · yolo", "31")
 		}
@@ -137,7 +141,45 @@ func (r *Repl) send(prompt string) {
 		}
 	} else if r.chat != nil {
 		r.chat.send(ctx, prompt)
+		r.learnContextWindow()
 	}
+}
+
+// contextLabel: "ctx NN%" from the last reply's own usage numbers; tokens only when the window size is unknown.
+func (r *Repl) contextLabel() string {
+	used, window := 0, 0
+	if r.provider.ID == "claude" {
+		used, window = r.claude.ContextTokens, r.claude.ContextWindow
+	} else if r.chat != nil {
+		used, window = r.chat.ContextTokens, contextWindow(r.provider, r.model)
+	}
+	if used <= 0 {
+		return ""
+	}
+	if window <= 0 {
+		if used >= 1000 {
+			return c(fmt.Sprintf(" · ctx %dk", used/1000), "90")
+		}
+		return c(fmt.Sprintf(" · ctx %d", used), "90")
+	}
+	pct := used * 100 / window
+	color := "90"
+	if pct > 80 {
+		color = "31"
+	}
+	return c(fmt.Sprintf(" · ctx %d%%", pct), color)
+}
+
+// learnContextWindow: window sizes come from /models (context_length); fetched once per provider, off the prompt's path.
+func (r *Repl) learnContextWindow() {
+	if r.chat == nil || r.chat.ContextTokens == 0 || contextWindow(r.provider, r.model) > 0 || r.windowLookups[r.provider.ID] {
+		return
+	}
+	if r.windowLookups == nil {
+		r.windowLookups = map[string]bool{}
+	}
+	r.windowLookups[r.provider.ID] = true
+	go listModels(context.Background(), r.provider)
 }
 
 func (r *Repl) projectLabel() string {
@@ -240,6 +282,10 @@ func (r *Repl) command(input string) bool {
 		r.chooseModel(arg)
 	case "/models":
 		r.printModels(arg)
+	case "/doctor":
+		ctx, stop := interruptibleContext()
+		runDoctor(ctx, r.modelFor)
+		stop()
 	case "/usage":
 		cmdLimits()
 	case "/projects":
@@ -253,7 +299,7 @@ func (r *Repl) command(input string) bool {
 		}
 		r.changeDirectory(arg)
 	case "/init":
-		r.initAgents()
+		r.initAgents(arg)
 	case "/agents":
 		if t, ok := projectInstructions(); ok {
 			println2(t)
@@ -360,7 +406,7 @@ func (r *Repl) openProject() {
 	if _, ok := projectInstructions(); !ok {
 		a := strings.ToLower(askLine(c(fmt.Sprintf("  Create AGENTS.md in %s now with %s · %s? [Y/n] ", r.projectLabel(), r.provider.ID, r.model), "1")))
 		if a == "" || a == "y" || a == "yes" {
-			r.initAgents()
+			r.initAgentsWithModel()
 		}
 	}
 }
@@ -430,7 +476,29 @@ func (r *Repl) addProject(raw string) {
 	println2(c("  ✓ saved project "+name+" → "+abbreviatePath(path), "32"))
 }
 
-func (r *Repl) initAgents() {
+// initAgents writes AGENTS.md from the build files; `/init ai` hands the job to the model instead.
+func (r *Repl) initAgents(arg string) {
+	if arg == "ai" {
+		r.initAgentsWithModel()
+		return
+	}
+	path := filepath.Join(cwd(), agentsFileName)
+	if _, err := os.Stat(path); err == nil {
+		println2(c("  AGENTS.md already exists — left as is (/init ai updates it with the model)", "33"))
+		return
+	}
+	if err := os.WriteFile(path, []byte(agentsScaffold(cwd())), 0o644); err != nil {
+		println2(c("  ✗ can't write AGENTS.md: "+err.Error(), "31"))
+		return
+	}
+	r.rebuild(true)
+	if r.chat != nil {
+		r.chat.reset() // pick up the new instructions
+	}
+	println2(c("  ✓ AGENTS.md created from the build files — fill in ## Notes", "32"))
+}
+
+func (r *Repl) initAgentsWithModel() {
 	path := filepath.Join(cwd(), agentsFileName)
 	before, err := os.ReadFile(path)
 	exists := err == nil

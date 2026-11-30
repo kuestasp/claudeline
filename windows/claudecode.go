@@ -247,9 +247,13 @@ type ClaudeSession struct {
 	PermissionMode string // "acceptEdits" or "bypassPermissions"
 	SessionID      string
 	LastRefused    bool
+	// ContextTokens is what the main conversation held after the last API call; ContextWindow comes from Claude Code's result.
+	ContextTokens int
+	ContextWindow int
+	activeModel   string
 }
 
-func (s *ClaudeSession) reset() { s.SessionID = "" }
+func (s *ClaudeSession) reset() { s.SessionID = ""; s.ContextTokens = 0 }
 
 // send streams one reply. Cancelling ctx (ctrl-c) stops Claude Code.
 func (s *ClaudeSession) send(ctx context.Context, prompt string) {
@@ -304,7 +308,7 @@ func (s *ClaudeSession) send(ctx context.Context, prompt string) {
 		out("\n")
 	}
 	if ctx.Err() != nil {
-		println2(c("  ⏹ interrupted", "33"))
+		println2(c("  ⏹ stopped", "33"))
 	} else if err != nil {
 		var lines []string
 		for _, l := range strings.Split(stderr.String(), "\n") {
@@ -348,6 +352,17 @@ func (s *ClaudeSession) handleEvent(line []byte, midLine *bool) {
 		if msg["stop_reason"] == "refusal" {
 			s.LastRefused = true
 		}
+		// Subagent calls have their own context; only the main conversation fills this one.
+		if u, ok := msg["usage"].(map[string]any); ok && e["parent_tool_use_id"] == nil {
+			sum := 0
+			for _, k := range []string{"input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"} {
+				n, _ := u[k].(float64)
+				sum += int(n)
+			}
+			if sum > 0 {
+				s.ContextTokens = sum
+			}
+		}
 		content, _ := msg["content"].([]any)
 		for _, b := range content {
 			block, _ := b.(map[string]any)
@@ -361,6 +376,7 @@ func (s *ClaudeSession) handleEvent(line []byte, midLine *bool) {
 		switch e["subtype"] {
 		case "init":
 			m, _ := e["model"].(string)
+			s.activeModel = m
 			src, _ := e["apiKeySource"].(string)
 			how := "Claude subscription"
 			if src != "" && src != "none" {
@@ -376,6 +392,23 @@ func (s *ClaudeSession) handleEvent(line []byte, midLine *bool) {
 		result, _ := e["result"].(string)
 		if strings.Contains(result, "Usage Policy") || e["stop_reason"] == "refusal" {
 			s.LastRefused = true
+		}
+		// modelUsage also lists helper models (haiku for titles); the window that matters is the main model's.
+		if usage, ok := e["modelUsage"].(map[string]any); ok {
+			best := 0.0
+			if main, ok := usage[s.activeModel].(map[string]any); ok {
+				best, _ = main["contextWindow"].(float64)
+			} else {
+				for _, v := range usage {
+					m, _ := v.(map[string]any)
+					if w, _ := m["contextWindow"].(float64); w > best {
+						best = w
+					}
+				}
+			}
+			if best > 0 {
+				s.ContextWindow = int(best)
+			}
 		}
 		if e["is_error"] == true {
 			if result == "" {

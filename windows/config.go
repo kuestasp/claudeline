@@ -176,3 +176,139 @@ Keep it concise: under ~150 lines.` + keep
 func sortProjects(p []SavedProject) {
 	sort.Slice(p, func(i, j int) bool { return strings.ToLower(p[i].Name) < strings.ToLower(p[j].Name) })
 }
+
+// agentsScaffold is AGENTS.md written from the build files alone: the same folder always gives the
+// same text, no model involved.
+func agentsScaffold(dir string) string {
+	// Build output and dependency folders say nothing about the project's layout.
+	generated := map[string]bool{"node_modules": true, "build": true, "dist": true, "target": true, "vendor": true, "__pycache__": true, "venv": true, "out": true}
+	var dirs []string
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || generated[name] {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && info.IsDir() {
+			dirs = append(dirs, name)
+		}
+	}
+	sort.Strings(dirs)
+
+	var build []string
+	for _, sub := range append([]string{""}, dirs...) {
+		prefix, label := "", ""
+		if sub != "" {
+			prefix, label = "cd "+sub+" && ", sub+"/"
+		}
+		for _, m := range manifestCommands(filepath.Join(dir, sub)) {
+			build = append(build, "- `"+label+m.file+"`")
+			for _, cmd := range m.commands {
+				build = append(build, "  - `"+prefix+cmd+"`")
+			}
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("# AGENTS.md\n\n## Build and test\n\n")
+	if len(build) == 0 {
+		b.WriteString("No build files found.\n")
+	} else {
+		b.WriteString(strings.Join(build, "\n") + "\n")
+	}
+	b.WriteString("\n## Layout\n\n")
+	if len(dirs) == 0 {
+		b.WriteString("Everything is at the top level.\n")
+	}
+	for _, d := range dirs {
+		b.WriteString("- `" + d + "/`\n")
+	}
+	b.WriteString("\n## Notes\n\n")
+	return b.String()
+}
+
+type manifest struct {
+	file     string
+	commands []string
+}
+
+// manifestCommands lists what each recognised manifest in dir supports, in a fixed order.
+// Only commands the file itself implies.
+func manifestCommands(dir string) []manifest {
+	exists := func(name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil }
+	read := func(name string) (string, bool) {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		return string(data), err == nil
+	}
+	var found []manifest
+
+	if exists("Package.swift") {
+		cmds := []string{"swift build"}
+		if exists("Tests") {
+			cmds = append(cmds, "swift test")
+		}
+		found = append(found, manifest{"Package.swift", cmds})
+	}
+	if exists("go.mod") {
+		found = append(found, manifest{"go.mod", []string{"go build ./...", "go vet ./...", "go test ./..."}})
+	}
+	if text, ok := read("package.json"); ok {
+		pm := "npm"
+		switch {
+		case exists("pnpm-lock.yaml"):
+			pm = "pnpm"
+		case exists("yarn.lock"):
+			pm = "yarn"
+		case exists("bun.lockb") || exists("bun.lock"):
+			pm = "bun"
+		}
+		var pkg struct {
+			Scripts map[string]any `json:"scripts"`
+		}
+		json.Unmarshal([]byte(text), &pkg)
+		cmds := []string{pm + " install"}
+		for _, s := range []string{"build", "test", "lint"} {
+			if _, ok := pkg.Scripts[s]; !ok {
+				continue
+			}
+			// `bun test` is Bun's own runner, not the package's test script.
+			if s == "test" && pm != "bun" {
+				cmds = append(cmds, pm+" test")
+			} else {
+				cmds = append(cmds, pm+" run "+s)
+			}
+		}
+		found = append(found, manifest{"package.json", cmds})
+	}
+	if exists("Cargo.toml") {
+		found = append(found, manifest{"Cargo.toml", []string{"cargo build", "cargo test"}})
+	}
+	if text, ok := read("pyproject.toml"); ok {
+		cmds := []string{"pip install -e ."}
+		if strings.Contains(text, "pytest") {
+			cmds = append(cmds, "pytest")
+		}
+		found = append(found, manifest{"pyproject.toml", cmds})
+	}
+	if text, ok := read("Makefile"); ok {
+		targets := map[string]bool{}
+		for _, line := range strings.Split(text, "\n") {
+			colon := strings.Index(line, ":")
+			// "x := y" is an assignment, not a target.
+			if colon < 0 || strings.HasPrefix(line, "\t") || strings.HasPrefix(line, ".") || strings.HasPrefix(line[colon:], ":=") {
+				continue
+			}
+			targets[strings.TrimSpace(line[:colon])] = true
+		}
+		var cmds []string
+		for _, t := range []string{"all", "build", "test", "check", "lint"} {
+			if targets[t] {
+				cmds = append(cmds, "make "+t)
+			}
+		}
+		if len(cmds) > 0 {
+			found = append(found, manifest{"Makefile", cmds})
+		}
+	}
+	return found
+}

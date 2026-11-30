@@ -77,11 +77,12 @@ let slashCommands: [SlashCommand] = [
     .init(name: "/project add", args: "[path]", help: "save a folder as a project (default: current folder)"),
     .init(name: "/project remove", args: "[name]", help: "forget a saved project (the folder isn't touched)"),
     .init(name: "/cd", args: "<path>", help: "change folder without saving it"),
-    .init(name: "/init", args: "", help: "write AGENTS.md for this folder with the current model"),
+    .init(name: "/init", args: "[ai]", help: "write AGENTS.md from the build files (ai: let the model write it)"),
     .init(name: "/agents", args: "", help: "show the AGENTS.md the agent is following"),
     .init(name: "/system", args: "[edit|off]", help: "your own system prompt (SYSTEM.md), used with every model"),
     .init(name: "/model", args: "[name]", help: "pick a model, or set one (openai:gpt-5 switches provider too)"),
     .init(name: "/models", args: "[provider]", help: "print every model you can use"),
+    .init(name: "/doctor", args: "", help: "check every connected provider: DNS, key, /models, a tiny completion"),
     .init(name: "/connect", args: "[url]", help: "add an API key — provider and models are detected for you"),
     .init(name: "/provider", args: "[name]", help: "switch provider"),
     .init(name: "/provider remove", args: "<name>", help: "delete a provider you added, and its key"),
@@ -132,6 +133,7 @@ final class Repl {
     }
 
     func run() async {
+        InterruptRouter.install()
         FontSetup.ensure()
         Updater.run()
         playIntro()
@@ -141,7 +143,7 @@ final class Repl {
         while true {
             print()
             let prompt = c("✻ \(provider.rawValue)", "1;38;5;173") + c(" · \(model) · \(projectLabel())", "90")
-                + (yolo ? c(" · yolo", "31") : "") + c(" ❯ ", "1;38;5;173")
+                + contextLabel() + (yolo ? c(" · yolo", "31") : "") + c(" ❯ ", "1;38;5;173")
             guard let line = editor.read(prompt: prompt) else { return }   // ctrl-d
             let input = line.trimmingCharacters(in: .whitespaces)
             if input.isEmpty { continue }
@@ -173,28 +175,45 @@ final class Repl {
         } else if let chat {
             let task = Task { await chat.send(prompt) }
             await withInterruptAsync({ task.cancel() }) { await task.value }
+            learnContextWindow()
         }
+    }
+
+    /// "ctx NN%" from the last reply's own usage numbers; tokens only when the window size is unknown.
+    private func contextLabel() -> String {
+        let used: Int?, window: Int?
+        if provider == .claude {
+            (used, window) = (claude.contextTokens, claude.contextWindow)
+        } else {
+            (used, window) = (chat?.contextTokens, ContextWindows.lookup(provider, model))
+        }
+        guard let used, used > 0 else { return "" }
+        guard let window, window > 0 else { return c(" · ctx \(used >= 1000 ? "\(used / 1000)k" : "\(used)")", "90") }
+        let pct = used * 100 / window
+        return c(" · ctx \(pct)%", pct > 80 ? "31" : "90")
+    }
+
+    private var windowLookups: Set<String> = []
+
+    /// Window sizes come from /models (context_length); fetched once per provider, off the prompt's path.
+    private func learnContextWindow() {
+        guard chat?.contextTokens != nil, ContextWindows.lookup(provider, model) == nil,
+              windowLookups.insert(provider.rawValue).inserted else { return }
+        let p = provider
+        Task.detached { _ = try? await listModels(p) }
     }
 
     /// While `body` runs, ctrl-c calls `onInterrupt` instead of killing claudeline.
     private func withInterrupt(_ onInterrupt: @escaping () -> Void, _ body: () -> Void) {
-        let source = installInterrupt(onInterrupt)
-        defer { source.cancel(); signal(SIGINT, SIG_DFL) }
+        InterruptRouter.set(onInterrupt)
+        defer { InterruptRouter.set(nil) }
         body()
     }
 
     private func withInterruptAsync(_ onInterrupt: @escaping () -> Void, _ body: () async -> Void) async {
-        let source = installInterrupt(onInterrupt)
-        defer { source.cancel(); signal(SIGINT, SIG_DFL) }
+        InterruptRouter.set(onInterrupt)
+        defer { InterruptRouter.set(nil) }
         await body()
-    }
-
-    private func installInterrupt(_ onInterrupt: @escaping () -> Void) -> DispatchSourceSignal {
-        signal(SIGINT, SIG_IGN)
-        let source = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-        source.setEventHandler(handler: onInterrupt)
-        source.resume()
-        return source
     }
 
     private func projectLabel() -> String {
@@ -263,6 +282,7 @@ final class Repl {
         case "/provider", "/providers": await switchProvider(arg)
         case "/model": await chooseModel(arg)
         case "/models": await printModels(arg)
+        case "/doctor": _ = try? await cancellable { await runDoctor(self.config) }
         case "/usage": _ = try? await cancellable { await cmdLimits() }
         case "/projects": await openProject()
         case "/intro": playIntro()
@@ -270,7 +290,7 @@ final class Repl {
         case "/cd":
             guard !arg.isEmpty else { print(c("  usage: /cd <path>", "33")); break }
             changeDirectory(arg)
-        case "/init": await initAgents()
+        case "/init": await initAgents(arg)
         case "/agents":
             if let rules = projectInstructions() { print(rules) } else { print(c("  no AGENTS.md here — /init writes one", "90")) }
         case "/system": editSystemPrompt(arg)
@@ -354,7 +374,7 @@ final class Repl {
             print(c("  Create AGENTS.md in \(projectLabel()) now with \(provider.rawValue) · \(model)? [Y/n] ", "1"), terminator: "")
             fflush(stdout)
             let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? "n"
-            if answer.isEmpty || answer == "y" || answer == "yes" { await initAgents() }
+            if answer.isEmpty || answer == "y" || answer == "yes" { await initAgentsWithModel() }
         }
     }
 
@@ -405,7 +425,25 @@ final class Repl {
         print(c("  ✓ saved project \(name) → \(abbreviatePath(path))", "32"))
     }
 
-    private func initAgents() async {
+    /// Deterministic AGENTS.md from the build files; `/init ai` hands the job to the model instead.
+    private func initAgents(_ arg: String) async {
+        if arg == "ai" { await initAgentsWithModel(); return }
+        let dir = FileManager.default.currentDirectoryPath
+        let url = URL(fileURLWithPath: dir).appendingPathComponent(agentsFileName)
+        if FileManager.default.fileExists(atPath: url.path) {
+            print(c("  AGENTS.md already exists — left as is (/init ai updates it with the model)", "33"))
+            return
+        }
+        do { try agentsScaffold(at: dir).write(to: url, atomically: true, encoding: .utf8) } catch {
+            print(c("  ✗ can't write AGENTS.md: \(error.localizedDescription)", "31"))
+            return
+        }
+        rebuild(keepHistory: true)
+        if provider != .claude { chat?.reset() } // pick up the new instructions
+        print(c("  ✓ AGENTS.md created from the build files — fill in ## Notes", "32"))
+    }
+
+    private func initAgentsWithModel() async {
         let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(agentsFileName)
         let exists = FileManager.default.fileExists(atPath: url.path)
         print(c("  \(exists ? "updating" : "writing") AGENTS.md with \(provider.rawValue) · \(model)…", "90"))

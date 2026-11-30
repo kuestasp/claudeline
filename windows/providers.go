@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,6 +33,8 @@ type Provider struct {
 	DefaultModel string
 	Pinned       []string
 	Custom       bool
+	// API is "responses" when the endpoint only speaks the Responses API, else chat completions.
+	API string
 }
 
 var (
@@ -102,6 +105,8 @@ type CustomProviderConfig struct {
 	Models  []string `json:"models"`
 	// Last model list read from the endpoint's /models, still offered when it can't be reached.
 	Detected []string `json:"detected,omitempty"`
+	// API is "responses" when the endpoint only speaks the Responses API; empty means chat completions.
+	API string `json:"api,omitempty"`
 }
 
 func (c CustomProviderConfig) provider() Provider {
@@ -115,7 +120,18 @@ func (c CustomProviderConfig) provider() Provider {
 	if len(pinned) > 0 {
 		def = pinned[0]
 	}
-	return Provider{ID: c.ID, Title: c.Title, BaseURL: c.BaseURL, DefaultModel: def, Pinned: pinned, Custom: true}
+	return Provider{ID: c.ID, Title: c.Title, BaseURL: c.BaseURL, DefaultModel: def, Pinned: pinned, Custom: true, API: c.API}
+}
+
+// setCustomProviderAPI remembers that an endpoint wants the Responses API, so the next session goes there first.
+func setCustomProviderAPI(id, api string) {
+	list := loadCustomProviders()
+	for i := range list {
+		if list[i].ID == id && list[i].API != api {
+			list[i].API = api
+			saveCustomProviders(list)
+		}
+	}
 }
 
 // rememberDetected stores the model list an endpoint returned so it's offered when the endpoint is down.
@@ -329,23 +345,58 @@ func fetchModelIDs(ctx context.Context, p Provider, key string) ([]string, error
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("%s /models returned HTTP %d: %s", p.Title, resp.StatusCode, apiErrorMessage(body))
+		return nil, &modelsError{fmt.Sprintf("%s /models returned HTTP %d: %s", p.Title, resp.StatusCode, apiErrorMessage(body)),
+			resp.StatusCode == 404 || resp.StatusCode == 405}
 	}
 	var obj struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+		Data []map[string]any `json:"data"`
 	}
 	if json.Unmarshal(body, &obj) != nil {
-		return nil, fmt.Errorf("%s /models returned an unexpected response", p.Title)
+		return nil, &modelsError{p.Title + " /models returned an unexpected response", true}
 	}
 	ids := make([]string, 0, len(obj.Data))
 	for _, d := range obj.Data {
-		if d.ID != "" {
-			ids = append(ids, d.ID)
+		if id, _ := d["id"].(string); id != "" {
+			ids = append(ids, id)
 		}
 	}
+	recordContextWindows(p.apiBase(), obj.Data)
 	return ids, nil
+}
+
+// modelsError: missing is true when the endpoint has no usable /models (404, 405, not a model list).
+type modelsError struct {
+	msg     string
+	missing bool
+}
+
+func (e *modelsError) Error() string { return e.msg }
+
+// Context window sizes some /models lists include, keyed by endpoint and model id.
+var (
+	contextWindowsMu sync.Mutex
+	contextWindows   = map[string]int{}
+)
+
+func recordContextWindows(base string, list []map[string]any) {
+	contextWindowsMu.Lock()
+	defer contextWindowsMu.Unlock()
+	for _, m := range list {
+		id, _ := m["id"].(string)
+		// Field names differ by server: OpenRouter, vLLM, and assorted gateways.
+		for _, k := range []string{"context_length", "context_window", "max_context_length", "max_model_len"} {
+			if n, ok := m[k].(float64); ok && n > 0 && id != "" {
+				contextWindows[base+" "+strings.TrimPrefix(id, "models/")] = int(n)
+				break
+			}
+		}
+	}
+}
+
+func contextWindow(p Provider, model string) int {
+	contextWindowsMu.Lock()
+	defer contextWindowsMu.Unlock()
+	return contextWindows[p.apiBase()+" "+model]
 }
 
 // displayModelName: "glm-5.3-flash" → "GLM 5.3 Flash", "kimi-k2-pro" → "Kimi K2 Pro".

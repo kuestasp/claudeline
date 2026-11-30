@@ -77,3 +77,71 @@ func resolveDirectory(_ raw: String) -> String? {
     guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
     return path
 }
+
+/// AGENTS.md written from the build files alone: the same folder always gives the same text, no model involved.
+func agentsScaffold(at dir: String) -> String {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: dir)
+    // Build output and dependency folders say nothing about the project's layout.
+    let generated: Set<String> = ["node_modules", "build", "dist", "target", "vendor", "__pycache__", "venv", "out"]
+    let dirs = ((try? fm.contentsOfDirectory(atPath: dir)) ?? []).filter { name in
+        var isDir: ObjCBool = false
+        return !name.hasPrefix(".") && !generated.contains(name)
+            && fm.fileExists(atPath: root.appendingPathComponent(name).path, isDirectory: &isDir) && isDir.boolValue
+    }.sorted()
+
+    var build: [String] = []
+    for sub in [""] + dirs {
+        let here = sub.isEmpty ? root : root.appendingPathComponent(sub)
+        let prefix = sub.isEmpty ? "" : "cd \(sub) && "
+        for (manifest, commands) in manifestCommands(in: here) {
+            build.append("- `\(sub.isEmpty ? "" : sub + "/")\(manifest)`")
+            build += commands.map { "  - `\(prefix)\($0)`" }
+        }
+    }
+
+    var text = "# AGENTS.md\n\n## Build and test\n\n"
+    text += build.isEmpty ? "No build files found.\n" : build.joined(separator: "\n") + "\n"
+    text += "\n## Layout\n\n"
+    text += dirs.isEmpty ? "Everything is at the top level.\n" : dirs.map { "- `\($0)/`" }.joined(separator: "\n") + "\n"
+    text += "\n## Notes\n\n"
+    return text
+}
+
+/// Commands each recognised manifest in `dir` supports, in a fixed order. Only commands the file itself implies.
+private func manifestCommands(in dir: URL) -> [(String, [String])] {
+    let fm = FileManager.default
+    func read(_ name: String) -> String? { try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8) }
+    func exists(_ name: String) -> Bool { fm.fileExists(atPath: dir.appendingPathComponent(name).path) }
+    var found: [(String, [String])] = []
+
+    if exists("Package.swift") {
+        found.append(("Package.swift", ["swift build"] + (exists("Tests") ? ["swift test"] : [])))
+    }
+    if exists("go.mod") { found.append(("go.mod", ["go build ./...", "go vet ./...", "go test ./..."])) }
+    if let json = read("package.json") {
+        let pm = exists("pnpm-lock.yaml") ? "pnpm" : exists("yarn.lock") ? "yarn" : exists("bun.lockb") || exists("bun.lock") ? "bun" : "npm"
+        let scripts = ((try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any])?["scripts"] as? [String: Any] ?? [:]
+        var cmds = ["\(pm) install"]
+        for s in ["build", "test", "lint"] where scripts[s] != nil {
+            // `bun test` is Bun's own runner, not the package's test script.
+            cmds.append(s == "test" && pm != "bun" ? "\(pm) test" : "\(pm) run \(s)")
+        }
+        found.append(("package.json", cmds))
+    }
+    if exists("Cargo.toml") { found.append(("Cargo.toml", ["cargo build", "cargo test"])) }
+    if let py = read("pyproject.toml") {
+        found.append(("pyproject.toml", ["pip install -e ."] + (py.contains("pytest") ? ["pytest"] : [])))
+    }
+    if let make = read("Makefile") {
+        let targets = Set(make.split(separator: "\n").compactMap { line -> String? in
+            guard let colon = line.firstIndex(of: ":"), !line.hasPrefix("\t"), !line.hasPrefix(".") else { return nil }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
+            // "x := y" is an assignment, not a target.
+            return line[colon...].hasPrefix(":=") ? nil : name
+        })
+        let wanted = ["all", "build", "test", "check", "lint"].filter(targets.contains)
+        if !wanted.isEmpty { found.append(("Makefile", wanted.map { "make \($0)" })) }
+    }
+    return found
+}

@@ -195,10 +195,14 @@ final class ClaudeCodeSession {
     private(set) var sessionID: String?
     /// True when the last reply was stopped by Anthropic's safety system (stop_reason "refusal").
     private(set) var lastRefused = false
+    /// Tokens in context after the last API call of the last reply, and the model's window (from Claude Code's result).
+    private(set) var contextTokens: Int?
+    private(set) var contextWindow: Int?
+    private var activeModel: String?
 
     init(model: String) { self.model = model }
 
-    func reset() { sessionID = nil }
+    func reset() { sessionID = nil; contextTokens = nil }
 
     private let lock = NSLock()
     private var running: Process?
@@ -256,7 +260,7 @@ final class ClaudeCodeSession {
         if midLine { print() }
         lock.lock(); let wasInterrupted = interrupted; lock.unlock()
         if wasInterrupted {
-            print(c("  ⏹ interrupted", "33"))
+            print(c("  ⏹ stopped", "33"))
         } else if p.terminationStatus != 0 {
             let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 .split(separator: "\n").filter { !$0.hasPrefix("⚠") }.suffix(3).joined(separator: "\n")
@@ -282,12 +286,19 @@ final class ClaudeCodeSession {
             // Text was already streamed; show the tools Claude decided to use.
             guard let msg = e["message"] as? [String: Any], let content = msg["content"] as? [[String: Any]] else { return }
             if msg["stop_reason"] as? String == "refusal" { lastRefused = true }
+            // Subagent calls have their own context; only the main conversation fills this one.
+            if e["parent_tool_use_id"] as? String == nil, let u = msg["usage"] as? [String: Any] {
+                let sum = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"]
+                    .reduce(0) { $0 + (u[$1] as? Int ?? 0) }
+                if sum > 0 { contextTokens = sum }
+            }
             for block in content where block["type"] as? String == "tool_use" {
                 if midLine { print(); midLine = false }
                 print(c("  ⏺ \(block["name"] as? String ?? "tool") ", "38;5;173") + c(summarize(block["input"]), "90"))
             }
         case "system":
             if e["subtype"] as? String == "init", let m = e["model"] as? String {
+                activeModel = m
                 // apiKeySource "none" means Claude Code is on the claude.ai OAuth login.
                 let src = e["apiKeySource"] as? String ?? "none"
                 print(c("  ↳ \(m) · \(src == "none" ? "Claude subscription" : "auth: \(src)")", "90"))
@@ -299,6 +310,11 @@ final class ClaudeCodeSession {
             if midLine { print(); midLine = false }
             let resultText = e["result"] as? String ?? ""
             if resultText.contains("Usage Policy") || e["stop_reason"] as? String == "refusal" { lastRefused = true }
+            // modelUsage also lists helper models (haiku for titles); the window that matters is the main model's.
+            if let usage = e["modelUsage"] as? [String: [String: Any]] {
+                let main = activeModel.flatMap { usage[$0] } ?? usage.values.max { ($0["contextWindow"] as? Int ?? 0) < ($1["contextWindow"] as? Int ?? 0) }
+                if let w = main?["contextWindow"] as? Int, w > 0 { contextWindow = w }
+            }
             if e["is_error"] as? Bool == true {
                 print(c("  ✗ \(resultText.isEmpty ? e["subtype"] as? String ?? "error" : resultText)", "31"))
             }
