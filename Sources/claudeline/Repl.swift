@@ -166,7 +166,8 @@ final class Repl {
         let editor = LineEditor(commands: slashCommands)
         while true {
             print()
-            let prompt = promptLine()
+            let (header, prompt) = promptLines()
+            if let header { print(header) }
             guard let line = editor.read(prompt: prompt) else { return }   // ctrl-d
             let input = line.trimmingCharacters(in: .whitespaces)
             if input.isEmpty { continue }
@@ -179,16 +180,27 @@ final class Repl {
         }
     }
 
-    private func promptLine() -> String {
+    /// The status header (nil in /minimal) and the input prompt below it. Drawn once per prompt;
+    /// git and credit come from caches refreshed between turns.
+    private func promptLines() -> (header: String?, input: String) {
+        let ascii = ProcessInfo.processInfo.environment["CLAUDELINE_ASCII"] == "1"
         let (used, window) = contextUsage()
-        let info = PromptInfo(provider: provider.rawValue, model: model, git: git, cwd: FileManager.default.currentDirectoryPath,
+        var info = PromptInfo(provider: provider.rawValue, model: model, git: git, cwd: FileManager.default.currentDirectoryPath,
                               contextTokens: used, contextWindow: window, sessionCostUSD: sessionCostUSD, costKnown: costKnown,
                               latency: lastLatency, hasReplied: hasReplied, yolo: yolo)
+        let creditIcon = ascii ? "" : "\u{F09D} "
+        if provider == .claude {
+            info.credit = claudeLimitSegment(icon: creditIcon)
+        } else {
+            Credits.refresh(provider)
+            info.credit = Credits.cached(provider).map { creditSegment($0, icon: creditIcon) }
+        }
         // /minimal owns this switch for the session; prompt.json only sets where it starts.
         var promptConfig = PromptConfig.load()
         promptConfig.minimal = false
-        let segments = promptSegments(info, config: promptConfig, minimal: minimal)
-        return renderReplPrompt(segments, ascii: ProcessInfo.processInfo.environment["CLAUDELINE_ASCII"] == "1")
+        let segments = promptSegments(info, config: promptConfig, minimal: minimal, icons: !ascii)
+        if minimal { return (nil, renderReplPrompt(segments, ascii: ascii)) }
+        return (renderPromptHeader(segments, ascii: ascii), promptInputMarker(ascii: ascii))
     }
 
     private func refreshGit() { git = gitState(at: FileManager.default.currentDirectoryPath) }

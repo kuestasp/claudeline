@@ -574,7 +574,7 @@ func TestRememberToolNeedsNoApproval(t *testing.T) {
 
 func TestPromptConfig(t *testing.T) {
 	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
-	if cfg := loadPromptConfig(); cfg.Minimal || strings.Join(cfg.Segments, ",") != "provider,model,git,cwd,tokens,cost,latency" {
+	if cfg := loadPromptConfig(); cfg.Minimal || strings.Join(cfg.Segments, ",") != "provider,model,git,cwd,tokens,cost,credit,latency" {
 		t.Fatalf("defaults: %+v", cfg)
 	}
 	os.WriteFile(promptConfigPath(), []byte(`{"segments":["model","bogus","cwd"],"minimal":true}`), 0o600)
@@ -582,11 +582,11 @@ func TestPromptConfig(t *testing.T) {
 		t.Fatalf("parsed: %+v", cfg)
 	}
 	os.WriteFile(promptConfigPath(), []byte(`{"minimal":true}`), 0o600)
-	if cfg := loadPromptConfig(); !cfg.Minimal || len(cfg.Segments) != 7 {
+	if cfg := loadPromptConfig(); !cfg.Minimal || strings.Join(cfg.Segments, ",") != strings.Join(defaultPromptSegments, ",") {
 		t.Fatalf("missing segments field must default: %+v", cfg)
 	}
 	os.WriteFile(promptConfigPath(), []byte(`{not json`), 0o600)
-	if cfg := loadPromptConfig(); cfg.Minimal || len(cfg.Segments) != 7 {
+	if cfg := loadPromptConfig(); cfg.Minimal || strings.Join(cfg.Segments, ",") != strings.Join(defaultPromptSegments, ",") {
 		t.Fatalf("malformed: %+v", cfg)
 	}
 }
@@ -1090,5 +1090,53 @@ func TestCustomProviderSwitchesToResponsesOnChineseBlockMessage(t *testing.T) {
 	}
 	if got := loadCustomProviders()[0].API; got != "responses" {
 		t.Fatalf("api saved as %q, want responses", got)
+	}
+}
+
+// Oh My Posh–style header line with the input on the line below (stdout isn't a terminal under go test,
+// so c() adds no escape codes).
+func TestPromptHeaderAndInputMarker(t *testing.T) {
+	segs := []segment{{173, 16, "a"}, {238, 252, "b"}}
+	if got := renderPromptHeader(segs, false); got != "╭─\ue0b6 a \ue0b0 b \ue0b0" {
+		t.Fatalf("header %q", got)
+	}
+	if got := renderPromptHeader(segs, true); got != "+- a  b " {
+		t.Fatalf("ascii header %q", got)
+	}
+	if got := promptInputMarker(false); got != "╰─❯ " {
+		t.Fatalf("marker %q", got)
+	}
+}
+
+func TestCreditSegment(t *testing.T) {
+	if s := creditSegment(12.345, ""); s.bg != 22 || s.fg != 255 || s.text != "$12.35 left" {
+		t.Fatalf("%+v", s)
+	}
+	if s := creditSegment(0.4, ""); s.bg != 160 {
+		t.Fatalf("low credit bg %d", s.bg)
+	}
+	if s := creditSegment(100_000_000, ""); s.text != "∞ left" {
+		t.Fatalf("unlimited %q", s.text)
+	}
+}
+
+// new-api style billing endpoints: quota minus usage (in cents).
+func TestFetchRemainingCredit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/dashboard/billing/subscription":
+			fmt.Fprint(w, `{"hard_limit_usd": 20}`)
+		case "/v1/dashboard/billing/usage":
+			fmt.Fprint(w, `{"total_usage": 750}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	if left, ok := fetchRemainingCredit(context.Background(), srv.URL+"/v1", "k"); !ok || left != 12.5 {
+		t.Fatalf("left=%v ok=%v", left, ok)
+	}
+	if _, ok := fetchRemainingCredit(context.Background(), srv.URL+"/nope", "k"); ok {
+		t.Fatal("missing billing endpoint must hide the block")
 	}
 }

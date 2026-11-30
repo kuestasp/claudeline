@@ -55,3 +55,22 @@ private func tag(_ text: String, _ code: String) -> String { "<\(code)>\(text)</
     #expect(promptCwd("/Users/me/a/b/c", home: "/Users/me") == "b/c")
     #expect(promptCwd("/tmp", home: "/Users/me") == "tmp")
 }
+
+@Test func headerIsOhMyPoshStyleWithInputBelow() {
+    let segs = [Segment(bg: 173, fg: 16, text: "a"), Segment(bg: 238, fg: 252, text: "b")]
+    #expect(renderPromptHeader(segs, ascii: false, color: tag)
+        == "<38;5;240>╭─</><38;5;173>\u{E0B6}</><48;5;173;38;5;16> a </><38;5;173;48;5;238>\u{E0B0}</><48;5;238;38;5;252> b </><38;5;238>\u{E0B0}</>")
+    #expect(renderPromptHeader(segs, ascii: true, color: tag) == "<38;5;240>+-</><48;5;173;38;5;16> a </><48;5;238;38;5;252> b </>")
+    #expect(promptInputMarker(ascii: false, color: tag) == "<38;5;240>╰─</><1;38;5;173>❯ </>")
+}
+
+@Test func creditBlockShowsRemainingAndUnlimited() {
+    let s = creditSegment(12.345, icon: "")
+    #expect(s.bg == 22 && s.fg == 255 && s.text == "$12.35 left")
+    #expect(creditSegment(0.4, icon: "").bg == 160)
+    #expect(creditSegment(100_000_000, icon: "").text == "∞ left")
+    var info = PromptInfo(provider: "gw", model: "m", git: nil, cwd: "/tmp")
+    info.credit = creditSegment(5, icon: "")
+    #expect(promptSegments(info, config: PromptConfig(), minimal: false).map(\.text) == ["✻ gw", "m", "tmp", "$5.00 left"])
+    #expect(promptSegments(info, config: PromptConfig(), minimal: false, icons: true)[1].text == "\u{F2DB} m")
+}

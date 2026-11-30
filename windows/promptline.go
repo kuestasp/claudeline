@@ -12,7 +12,7 @@ import (
 // The REPL prompt: powerline blocks (provider, model, git, cwd, tokens, cost, latency) from prompt.json.
 // prompt.go is the PowerShell prompt; this is the one inside claudeline.
 
-var defaultPromptSegments = []string{"provider", "model", "git", "cwd", "tokens", "cost", "latency"}
+var defaultPromptSegments = []string{"provider", "model", "git", "cwd", "tokens", "cost", "credit", "latency"}
 
 type PromptConfig struct {
 	Segments []string
@@ -91,7 +91,8 @@ func (r *Repl) refreshGit() {
 	r.git, r.inGit = gitStatus(cwd())
 }
 
-// promptSegments: the blocks that have content, in the configured order.
+// promptSegments: the blocks that have content, in the configured order. r.icons prefixes Nerd Font
+// glyphs (off in tests and with CLAUDELINE_ASCII=1).
 func (r *Repl) promptSegments() []segment {
 	if r.minimal {
 		return []segment{{238, 252, r.model}}
@@ -102,29 +103,35 @@ func (r *Repl) promptSegments() []segment {
 	} else if r.chat != nil {
 		used, window = r.chat.ContextTokens, contextWindow(r.provider, r.model)
 	}
+	icon := func(glyph string) string {
+		if r.icons {
+			return glyph + " "
+		}
+		return ""
+	}
 	var segs []segment
 	for _, name := range r.promptCfg.Segments {
 		switch name {
 		case "provider":
 			segs = append(segs, segment{173, 16, "✻ " + r.provider.ID})
 		case "model":
-			segs = append(segs, segment{238, 252, r.model})
+			segs = append(segs, segment{238, 252, icon("\uf2db") + r.model})
 		case "git":
 			if r.inGit {
-				s := segment{70, 16, r.git.branch}
+				s := segment{70, 16, icon("\ue0a0") + r.git.branch}
 				if r.git.dirty {
-					s = segment{214, 16, r.git.branch + "*"}
+					s = segment{214, 16, icon("\ue0a0") + r.git.branch + "*"}
 				}
 				segs = append(segs, s)
 			}
 		case "cwd":
-			segs = append(segs, segment{31, 255, cwdLabel(cwd())})
+			segs = append(segs, segment{31, 255, icon("\uf07c") + cwdLabel(cwd())})
 		case "tokens":
 			if used <= 0 {
 				continue
 			}
 			bgc, fgc := tokenColors(used, window)
-			segs = append(segs, segment{bgc, fgc, formatTokens(used) + " tk"})
+			segs = append(segs, segment{bgc, fgc, icon("\uf1c0") + formatTokens(used) + " tk"})
 		case "cost":
 			if !r.replied {
 				continue
@@ -133,10 +140,18 @@ func (r *Repl) promptSegments() []segment {
 			if r.costKnown {
 				text = fmt.Sprintf("$%.4f", r.sessionCostUSD)
 			}
-			segs = append(segs, segment{237, 250, text})
+			segs = append(segs, segment{237, 250, icon("\uf155") + text})
+		case "credit":
+			if r.provider.ID == "claude" {
+				if s, ok := claudeLimitSegment(icon("\uf09d")); ok {
+					segs = append(segs, s)
+				}
+			} else if left, ok := cachedCredit(r.provider); ok {
+				segs = append(segs, creditSegment(left, icon("\uf09d")))
+			}
 		case "latency":
 			if r.replied {
-				segs = append(segs, segment{236, 245, fmt.Sprintf("%.1fs", r.lastLatency.Seconds())})
+				segs = append(segs, segment{236, 245, icon("\uf017") + fmt.Sprintf("%.1fs", r.lastLatency.Seconds())})
 			}
 		}
 	}
@@ -165,8 +180,51 @@ func renderReplPrompt(segs []segment, ascii bool) string {
 	return b.String() + c(" ❯ ", "1;38;5;173")
 }
 
-func (r *Repl) promptLine() string {
-	return renderReplPrompt(r.promptSegments(), os.Getenv("CLAUDELINE_ASCII") == "1")
+// renderPromptHeader: Oh My Posh–style first line, "╭─" then rounded-cap powerline blocks. The input
+// goes on the line below after promptInputMarker, so long status never squeezes what you type.
+func renderPromptHeader(segs []segment, ascii bool) string {
+	var b strings.Builder
+	if ascii {
+		b.WriteString(c("+-", "38;5;240"))
+	} else {
+		b.WriteString(c("╭─", "38;5;240"))
+	}
+	if len(segs) == 0 {
+		return b.String()
+	}
+	if !ascii {
+		b.WriteString(c("\ue0b6", fmt.Sprintf("38;5;%d", segs[0].bg)))
+	}
+	for i, s := range segs {
+		if !ascii && i > 0 {
+			b.WriteString(c("\ue0b0", fmt.Sprintf("38;5;%d;48;5;%d", segs[i-1].bg, s.bg)))
+		}
+		b.WriteString(c(" "+s.text+" ", fmt.Sprintf("48;5;%d;38;5;%d", s.bg, s.fg)))
+	}
+	if !ascii {
+		b.WriteString(c("\ue0b0", fmt.Sprintf("38;5;%d", segs[len(segs)-1].bg)))
+	}
+	return b.String()
+}
+
+func promptInputMarker(ascii bool) string {
+	if ascii {
+		return c("\\-", "38;5;240") + c("> ", "1;38;5;173")
+	}
+	return c("╰─", "38;5;240") + c("❯ ", "1;38;5;173")
+}
+
+// promptLines: the status header ("" in /minimal) and the input prompt below it. Drawn once per
+// prompt; git and credit come from caches refreshed between turns.
+func (r *Repl) promptLines() (header, input string) {
+	ascii := os.Getenv("CLAUDELINE_ASCII") == "1"
+	r.icons = !ascii
+	refreshCredit(r.provider)
+	segs := r.promptSegments()
+	if r.minimal {
+		return "", renderReplPrompt(segs, ascii)
+	}
+	return renderPromptHeader(segs, ascii), promptInputMarker(ascii)
 }
 
 // recordTurn folds one finished turn into the session totals and today's stats.json.

@@ -61,6 +61,7 @@ type Repl struct {
 	// git is the prompt's branch segment, read only when something may have changed it.
 	git   gitInfo
 	inGit bool
+	icons bool // Nerd Font glyphs in the prompt blocks
 	// Session totals; costKnown goes false once a turn's model had no price.
 	sessionIn, sessionOut, cacheRead, cacheWrite int
 	sessionCostUSD, lastTurnCostUSD              float64
@@ -127,7 +128,11 @@ func (r *Repl) run() {
 	r.refreshGit()
 	for {
 		out("\n")
-		line, ok := r.editor.read(r.promptLine())
+		header, prompt := r.promptLines()
+		if header != "" {
+			println2(header)
+		}
+		line, ok := r.editor.read(prompt)
 		if !ok {
 			return
 		}
