@@ -18,6 +18,9 @@ let toolSchemas: [[String: Any]] = [
          ["command": str("Command to run")], required: ["command"]),
     tool("remember", "Save a short fact about the user or project to keep across sessions.",
          ["fact": str("The fact, one short line")], required: ["fact"]),
+    tool("spawn_subagent", "Hand a self-contained task to a subagent on a faster, cheaper model. It gets only the task (no conversation history, no tools) and returns its answer.",
+         ["role": str("What the subagent is, e.g. reviewer or summarizer"), "task": str("The complete task, with everything it needs")],
+         required: ["role", "task"]),
 ]
 
 private func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
@@ -35,8 +38,15 @@ final class ToolRunner {
     var approvalOverride: ((String, String) -> Bool)?
     /// Called after every bash command finishes (the REPL refreshes its git state with it).
     var afterShell: (() -> Void)?
+    private let shellHook = NSLock()
 
     init(autoApprove: Bool) { self.autoApprove = autoApprove }
+
+    /// True when the batch rules treat `name` as possibly asking: write_file, edit_file and bash, unless yolo is on.
+    /// ("always allow" for a tool doesn't count; only yolo makes them concurrent.)
+    func needsApproval(_ name: String) -> Bool {
+        ["write_file", "edit_file", "bash"].contains(name) && !autoApprove
+    }
 
     private func resolve(_ path: String) -> URL {
         let expanded = (path as NSString).expandingTildeInPath
@@ -137,7 +147,8 @@ final class ToolRunner {
     private func bash(_ a: [String: Any]) -> String {
         guard let cmd = a["command"] as? String else { return "error: command is required" }
         guard approve("bash", c(cmd, "1")) else { return ChatAgent.deniedResult }
-        defer { afterShell?() }
+        // Calls may run in parallel; hooks (the REPL's git refresh) must not overlap.
+        defer { shellHook.lock(); afterShell?(); shellHook.unlock() }
 
         // The command runs as leader of its own process group so a timeout or ctrl-c can kill everything it started.
         var fds: [Int32] = [0, 0]

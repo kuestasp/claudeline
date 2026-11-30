@@ -171,10 +171,7 @@ func cmdInit(_ shell: String) {
 let help = """
 \(c("✻ claudeline", "1;38;5;173")) — Claude account, usage, and an Oh My Posh–style prompt
 
-  claudeline [--yolo] [--minimal] [--no-anim]
-                                open the coding agent (Claude subscription, OpenAI, Gemini, OpenRouter)
-                                --yolo runs tools without asking · --minimal shows only the model in
-                                the prompt · --no-anim skips the intro animation
+  claudeline                    open the coding agent (Claude subscription, OpenAI, Gemini, OpenRouter)
   claudeline status             account, plan limits, today's usage
   claudeline update             download and install the latest version
   claudeline provider add <name> <url> [model …]
@@ -192,6 +189,7 @@ let help = """
                                 then use  cc  to pick a project and open Claude in it
 
   CLAUDELINE_ASCII=1            prompt without Nerd Font glyphs
+  CLAUDELINE_NO_ANIM=1          skip the intro animation
 """
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -200,14 +198,8 @@ func flagValue(_ name: String) -> String? {
     return args[i + 1]
 }
 
-/// Flags of the interactive agent: any mix of them, in any order, opens it.
-let replFlags: Set<String> = ["--yolo", "--minimal", "--no-anim"]
-
 switch args.first {
-case _ where args.allSatisfy(replFlags.contains):
-    // The intro reads CLAUDELINE_NO_ANIM, so the flag only has to set it before the REPL starts.
-    if args.contains("--no-anim") { setenv("CLAUDELINE_NO_ANIM", "1", 1) }
-    await Repl(yolo: args.contains("--yolo"), minimal: args.contains("--minimal")).run()
+case nil: await Repl().run()
 case "status":
     let ok = await cmdAccount()
     print()

@@ -190,7 +190,9 @@ func claudeLoggedIn(refresh: Bool = false) -> Bool {
 
 final class ClaudeCodeSession {
     var model: String
-    var permissionMode = "acceptEdits"   // edits allowed, shell commands need --yolo
+    var permissionMode = "acceptEdits"   // edits allowed, shell commands need yolo (the REPL's default)
+    /// /fast: Claude Code gets a large thinking budget.
+    var fast = false
     private(set) var sessionID: String?
     /// True when the last reply was stopped by Anthropic's safety system (stop_reason "refusal").
     private(set) var lastRefused = false
@@ -241,7 +243,9 @@ final class ClaudeCodeSession {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: claude)
         p.arguments = args
-        p.environment = claudeEnvironment()
+        var env = claudeEnvironment()
+        if fast { env["MAX_THINKING_TOKENS"] = fastThinkingTokens }
+        p.environment = env
         p.currentDirectoryURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let out = Pipe(), err = Pipe()
         p.standardOutput = out

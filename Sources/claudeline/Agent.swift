@@ -9,7 +9,7 @@ final class ChatAgent {
     let tools: ToolRunner
     private var messages: [[String: Any]] = []
     private let maxSteps = 40
-    private var useResponses: Bool
+    private(set) var useResponses: Bool
     private var chatConfirmed = false
     /// Tokens the last reply reported in its usage block: what the next request starts from.
     private(set) var contextTokens: Int?
@@ -18,6 +18,15 @@ final class ChatAgent {
     /// True once the last send() got an answer from the model.
     private(set) var turnReplied = false
     private var callUsage = TurnUsage()
+
+    // Session toggles (/fast, /throttle, /limit-tools); the REPL sets them on every new agent.
+    var fast = false
+    var throttle = false
+    var limitTools = false
+    /// The network (tests swap in a stub).
+    var session: URLSession = .shared
+    private var subagentRuns: [SubagentRun] = []
+    private let runsLock = NSLock()
 
     static let deniedResult = "denied by user"
     static let deniedForModel = "User denied this command. Do not try again. Stop and ask the user what they meant."
@@ -91,29 +100,88 @@ final class ChatAgent {
             if reply.calls.isEmpty { return }
 
             var denied = false
-            for call in reply.calls {
-                // After ctrl-c every call still needs a tool message, but none may run.
-                if Task.isCancelled {
-                    messages.append(["role": "tool", "tool_call_id": call.id, "content": "interrupted by user"])
-                    continue
+            let calls = reply.calls
+            // Calls that never ask for approval run side by side; one that might ask makes the batch sequential.
+            // Either way the ⏺ / ⎿ lines and the stored messages follow the order the model gave.
+            if calls.count > 1, !calls.contains(where: { tools.needsApproval($0.name) }) {
+                for call in calls { print(toolLabel(call)) }
+                let results = await withTaskGroup(of: (Int, String).self) { group -> [String] in
+                    for (i, call) in calls.enumerated() {
+                        group.addTask { (i, Task.isCancelled ? "interrupted by user" : await self.execute(call, key: key)) }
+                    }
+                    var out = [String](repeating: "", count: calls.count)
+                    for await (i, r) in group { out[i] = r }
+                    return out
                 }
-                // A denial ends the reply's tool calls: the rest are answered without running.
-                if denied {
-                    messages.append(["role": "tool", "tool_call_id": call.id, "content": ChatAgent.skippedAfterDenial])
-                    continue
+                for (call, raw) in zip(calls, results) {
+                    let result = settle(raw, denied: &denied)
+                    print(c("    ⎿ " + (result.split(separator: "\n").first.map(String.init) ?? "").prefix(120), "90"))
+                    messages.append(["role": "tool", "tool_call_id": call.id, "content": limitTools ? limitToolOutput(result) : result])
                 }
-                print(c("  ⏺ \(call.name) ", "38;5;173") + c(preview(call.arguments), "90"))
-                var result = tools.run(call.name, call.arguments)
-                // ctrl-c at the approval prompt also reads as a denial; that is an interruption, not an answer.
-                if result == ChatAgent.deniedResult {
-                    if Task.isCancelled { result = "interrupted by user" } else { denied = true; result = ChatAgent.deniedForModel }
+            } else {
+                for call in calls {
+                    // After ctrl-c every call still needs a tool message, but none may run.
+                    if Task.isCancelled {
+                        messages.append(["role": "tool", "tool_call_id": call.id, "content": "interrupted by user"])
+                        continue
+                    }
+                    // A denial ends the reply's tool calls: the rest are answered without running.
+                    if denied {
+                        messages.append(["role": "tool", "tool_call_id": call.id, "content": ChatAgent.skippedAfterDenial])
+                        continue
+                    }
+                    print(toolLabel(call))
+                    let result = settle(await execute(call, key: key), denied: &denied)
+                    print(c("    ⎿ " + (result.split(separator: "\n").first.map(String.init) ?? "").prefix(120), "90"))
+                    messages.append(["role": "tool", "tool_call_id": call.id, "content": limitTools ? limitToolOutput(result) : result])
                 }
-                print(c("    ⎿ " + (result.split(separator: "\n").first.map(String.init) ?? "").prefix(120), "90"))
-                messages.append(["role": "tool", "tool_call_id": call.id, "content": result])
             }
             if denied { await askAfterDenial(key: key); return }
         }
         print(c("  ✗ stopped after \(maxSteps) tool steps", "33"))
+    }
+
+    /// ctrl-c at the approval prompt also reads as a denial; that is an interruption, not an answer.
+    private func settle(_ raw: String, denied: inout Bool) -> String {
+        guard raw == ChatAgent.deniedResult else { return raw }
+        if Task.isCancelled { return "interrupted by user" }
+        denied = true
+        return ChatAgent.deniedForModel
+    }
+
+    private func toolLabel(_ call: ToolCall) -> String {
+        if call.name == "spawn_subagent", let role = parseArguments(call.arguments)?["role"] as? String {
+            return c("  ⏺ subagent \(role) · \(subagentModel(provider, model))", "38;5;173")
+        }
+        return c("  ⏺ \(call.name) ", "38;5;173") + c(preview(call.arguments), "90")
+    }
+
+    /// Runs one tool call. spawn_subagent is the only one that waits on the network.
+    private func execute(_ call: ToolCall, key: String) async -> String {
+        guard call.name == "spawn_subagent", let args = parseArguments(call.arguments) else { return tools.run(call.name, call.arguments) }
+        guard let role = args["role"] as? String, let task = args["task"] as? String, !role.isEmpty, !task.isEmpty else {
+            return "error: role and task are required"
+        }
+        let run = await Subagent.run(provider: provider, currentModel: model, role: role, task: task, key: key,
+                                     fast: fast, throttle: throttle, useResponses: useResponses, session: session)
+        keep(run)
+        return run.text
+    }
+
+    /// Locks are only allowed outside async code.
+    private func keep(_ run: SubagentRun) {
+        runsLock.lock(); subagentRuns.append(run); runsLock.unlock()
+    }
+
+    /// Subagent calls since the last time this was asked, for the REPL's totals and stats.
+    func takeSubagentRuns() -> [SubagentRun] {
+        runsLock.lock(); defer { runsLock.unlock() }
+        defer { subagentRuns = [] }
+        return subagentRuns
+    }
+
+    private func parseArguments(_ json: String) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
     }
 
     /// One more request with tools switched off, so the model has to answer in text instead of retrying.
@@ -144,30 +212,34 @@ final class ChatAgent {
         return reply
     }
 
-    static func chatBody(provider: Provider, model: String, messages: [[String: Any]], toolChoice: String?) -> [String: Any] {
+    static func chatBody(provider: Provider, model: String, messages: [[String: Any]], toolChoice: String?, fast: Bool = false) -> [String: Any] {
         var body: [String: Any] = ["model": model, "messages": messages, "tools": toolSchemas, "stream": true]
         // Without this OpenAI and OpenRouter leave usage out of streamed replies; other servers may reject the field.
         if provider == .openai || provider == .openrouter { body["stream_options"] = ["include_usage": true] }
         if let toolChoice { body["tool_choice"] = toolChoice }
+        if fast { body.merge(fastFields(provider: provider, model: model, responses: false)) { $1 } }
         return body
     }
 
-    static func responsesBody(model: String, messages: [[String: Any]], toolChoice: String?) -> [String: Any] {
+    static func responsesBody(model: String, messages: [[String: Any]], toolChoice: String?, fast: Bool = false) -> [String: Any] {
         let (instructions, input) = responsesInput(messages)
         var body: [String: Any] = ["model": model, "input": input, "tools": responsesToolSchemas(toolSchemas), "stream": true]
         if !instructions.isEmpty { body["instructions"] = instructions }
         if let toolChoice { body["tool_choice"] = toolChoice }
+        if fast { body["reasoning"] = ["effort": "high"] }
         return body
     }
 
     private func streamChat(key: String, toolChoice: String?) async throws -> Reply {
         let req = try providerRequest(provider, path: "chat/completions", key: key,
-                                      body: ChatAgent.chatBody(provider: provider, model: model, messages: messages, toolChoice: toolChoice))
+                                      body: ChatAgent.chatBody(provider: provider, model: model, messages: messages, toolChoice: toolChoice, fast: fast))
 
         var out = StreamOutput()
         out.wait(for: provider.title)
         defer { out.clearWaiting() }
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let (bytes, resp) = try await withThrottle(throttle, title: provider.title, beforeWait: { out.clearWaiting() }) {
+            try await session.bytes(for: req)
+        }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code != 200 {
             let body = try await errorBody(bytes)
@@ -227,12 +299,14 @@ final class ChatAgent {
     /// Responses API (/responses): same conversation, sent as input items with the system prompt as instructions.
     private func streamResponses(key: String, toolChoice: String?) async throws -> Reply {
         let req = try providerRequest(provider, path: "responses", key: key,
-                                      body: ChatAgent.responsesBody(model: model, messages: messages, toolChoice: toolChoice))
+                                      body: ChatAgent.responsesBody(model: model, messages: messages, toolChoice: toolChoice, fast: fast))
 
         var out = StreamOutput()
         out.wait(for: provider.title)
         defer { out.clearWaiting() }
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let (bytes, resp) = try await withThrottle(throttle, title: provider.title, beforeWait: { out.clearWaiting() }) {
+            try await session.bytes(for: req)
+        }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code != 200 {
             let body = try await errorBody(bytes)

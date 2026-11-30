@@ -65,7 +65,8 @@ func promptSegments(_ info: PromptInfo, config: PromptConfig, minimal: Bool) -> 
         case "tokens":
             guard let used = info.contextTokens, used > 0 else { break }
             var bg = 240
-            if let w = info.contextWindow, w > 0 { let pct = used * 100 / w; bg = pct < 50 ? 28 : pct < 80 ? 178 : 160 }
+            // Exact fractions: red above 85 %, yellow from 50 %.
+            if let w = info.contextWindow, w > 0 { bg = used * 100 > 85 * w ? 160 : used * 100 >= 50 * w ? 178 : 28 }
             out.append(Segment(bg: bg, fg: bg == 240 || bg == 160 ? 255 : 16, text: formatTokens(used) + " tk"))
         case "cost":
             guard info.hasReplied else { break }

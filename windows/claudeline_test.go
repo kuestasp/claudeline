@@ -11,8 +11,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // Every test gets a throwaway config dir: nothing here may read or write the user's real one.
@@ -751,5 +754,307 @@ func TestCustomProviderRemembersChatAPI(t *testing.T) {
 	a.send(context.Background(), "hello")
 	if got := loadCustomProviders()[0].API; got != "chat" {
 		t.Fatalf("api = %q, want chat", got)
+	}
+}
+
+// MARK: toggles, subagents, parallel calls
+
+// replyServer answers the main (streamed) requests with script(n) and the subagent's (gpt-4o-mini,
+// not streamed) with sub; it records every request body.
+type replyServer struct {
+	mu       sync.Mutex
+	requests []map[string]any
+	running  int
+	overlap  int
+}
+
+func (s *replyServer) bodies() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]map[string]any(nil), s.requests...)
+}
+
+func newReplyServer(t *testing.T, main func(n int, w http.ResponseWriter), sub func(w http.ResponseWriter)) (*replyServer, *httptest.Server) {
+	rs := &replyServer{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		data, _ := io.ReadAll(r.Body)
+		json.Unmarshal(data, &body)
+		rs.mu.Lock()
+		rs.requests = append(rs.requests, body)
+		n := len(rs.requests)
+		isSub := body["model"] == "gpt-4o-mini"
+		if isSub {
+			rs.running++
+			rs.overlap = max(rs.overlap, rs.running)
+		}
+		rs.mu.Unlock()
+		if isSub {
+			time.Sleep(150 * time.Millisecond)
+			sub(w)
+			rs.mu.Lock()
+			rs.running--
+			rs.mu.Unlock()
+			return
+		}
+		main(n, w)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("CLAUDELINE_OPENAI_BASE_URL", srv.URL)
+	t.Setenv("OPENAI_API_KEY", "test")
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	return rs, srv
+}
+
+func textChunk(s string) map[string]any {
+	return map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": s}}}}
+}
+
+func toolMessages(a *ChatAgent) []map[string]any {
+	var out []map[string]any
+	for _, m := range a.messages {
+		if m["role"] == "tool" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func TestParallelReadsKeepCallOrder(t *testing.T) {
+	dir := t.TempDir()
+	one, two := filepath.Join(dir, "one.txt"), filepath.Join(dir, "two.txt")
+	os.WriteFile(one, []byte("first file"), 0o600)
+	os.WriteFile(two, []byte("second file"), 0o600)
+	rs, _ := newReplyServer(t, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			sseSend(w, toolCallChunk(0, "c1", "read_file", map[string]string{"path": one}))
+			sseSend(w, toolCallChunk(1, "c2", "read_file", map[string]string{"path": two}))
+		} else {
+			sseSend(w, textChunk("ok"))
+		}
+	}, nil)
+	// Not yolo: read_file needs no approval, so the batch still runs together.
+	a := newChatAgent(pOpenAI, "gpt-test", newToolRunner(false, func(string) (string, bool) { t.Fatal("asked"); return "", false }))
+	a.send(context.Background(), "read both")
+	tools := toolMessages(a)
+	if len(tools) != 2 || tools[0]["tool_call_id"] != "c1" || tools[1]["tool_call_id"] != "c2" ||
+		!strings.Contains(tools[0]["content"].(string), "first file") || !strings.Contains(tools[1]["content"].(string), "second file") {
+		t.Fatalf("tool messages out of order: %v", tools)
+	}
+	if len(rs.bodies()) != 2 {
+		t.Fatalf("want 2 requests, got %d", len(rs.bodies()))
+	}
+}
+
+func TestParallelSubagentsOverlapAndApprovalBatchStaysSequential(t *testing.T) {
+	rs, _ := newReplyServer(t, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			sseSend(w, toolCallChunk(0, "c1", subagentToolName, map[string]string{"role": "a", "task": "one"}))
+			sseSend(w, toolCallChunk(1, "c2", subagentToolName, map[string]string{"role": "b", "task": "two"}))
+		} else {
+			sseSend(w, textChunk("ok"))
+		}
+	}, func(w http.ResponseWriter) {
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": "answer"}}}})
+	})
+	a := newChatAgent(pOpenAI, "gpt-test", newToolRunner(false, nil))
+	a.send(context.Background(), "go")
+	if rs.overlap < 2 {
+		t.Fatalf("subagent calls did not overlap (max %d at once)", rs.overlap)
+	}
+	if tools := toolMessages(a); len(tools) != 2 || tools[0]["tool_call_id"] != "c1" || tools[1]["tool_call_id"] != "c2" {
+		t.Fatalf("order: %v", tools)
+	}
+	// A batch with a call that needs approval is not parallel unless yolo is on.
+	writing := []toolCall{{Name: "read_file"}, {Name: "write_file"}}
+	if a.canRunParallel(writing) {
+		t.Fatal("write_file without yolo must run the batch sequentially")
+	}
+	a.tools.AutoApprove = true
+	if !a.canRunParallel(writing) {
+		t.Fatal("yolo batches run in parallel")
+	}
+}
+
+func TestLimitToolOutput(t *testing.T) {
+	if s := strings.Repeat("a", 2048); limitToolOutput(s) != s {
+		t.Fatal("2048 bytes must pass untouched")
+	}
+	got := limitToolOutput(strings.Repeat("a", 3000))
+	if got != strings.Repeat("a", 2048)+"\n…[truncated 952 bytes]" {
+		t.Fatalf("ascii cut: %q", got[len(got)-40:])
+	}
+	// "a" + 1500 × "é": byte 2048 is the second byte of an é, so the cut backs up to 2047.
+	s := "a" + strings.Repeat("é", 1500)
+	got = limitToolOutput(s)
+	head, tail, _ := strings.Cut(got, "\n…")
+	if !utf8.ValidString(got) || len(head) != 2047 || tail != fmt.Sprintf("[truncated %d bytes]", len(s)-2047) {
+		t.Fatalf("utf-8 cut: head %d bytes, tail %q", len(head), tail)
+	}
+}
+
+func TestLimitToolsAppliesToWhatTheModelGets(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "big.txt")
+	os.WriteFile(file, []byte(strings.Repeat("x", 5000)), 0o600)
+	rs, _ := newReplyServer(t, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			sseSend(w, toolCallChunk(0, "c1", "read_file", map[string]string{"path": file}))
+		} else {
+			sseSend(w, textChunk("ok"))
+		}
+	}, nil)
+	tr := newToolRunner(true, nil)
+	tr.Opts.LimitTools = true
+	a := newChatAgent(pOpenAI, "gpt-test", tr)
+	a.send(context.Background(), "read it")
+	msgs := rs.bodies()[1]["messages"].([]any)
+	content := msgs[len(msgs)-1].(map[string]any)["content"].(string)
+	if !strings.Contains(content, "…[truncated ") || len(content) > 2048+40 {
+		t.Fatalf("tool result not capped: %d bytes", len(content))
+	}
+}
+
+func TestThrottleRetriesOnce(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(429)
+			fmt.Fprint(w, `{"error":{"message":"slow down"}}`)
+			return
+		}
+		sseSend(w, textChunk("hello"))
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	t.Setenv("CLAUDELINE_OPENAI_BASE_URL", srv.URL)
+	t.Setenv("OPENAI_API_KEY", "test")
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	tr := newToolRunner(true, nil)
+	tr.Opts.Throttle = true
+	a := newChatAgent(pOpenAI, "gpt-test", tr)
+	a.send(context.Background(), "hi")
+	if calls.Load() != 2 || !a.Replied {
+		t.Fatalf("throttle on: %d requests, replied %v", calls.Load(), a.Replied)
+	}
+	// Off: the 429 is an error and nothing is retried.
+	calls.Store(0)
+	a = newChatAgent(pOpenAI, "gpt-test", newToolRunner(true, nil))
+	a.send(context.Background(), "hi")
+	if calls.Load() != 1 || a.Replied {
+		t.Fatalf("throttle off: %d requests, replied %v", calls.Load(), a.Replied)
+	}
+	// Retry-After is capped at 30s; without it the wait doubles from 1s.
+	if throttleDelay("120", 0) != 30 || throttleDelay("", 0) != 1 || throttleDelay("", 3) != 8 || throttleDelay("Wed, 21 Oct 2026 07:28:00 GMT", 2) != 4 {
+		t.Fatal("throttleDelay")
+	}
+}
+
+func TestThrottleWaitStopsOnCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(503)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	p := Provider{ID: "x", Title: "X", BaseURL: srv.URL}
+	began := time.Now()
+	resp, err := doProviderRequest(ctx, p, "chat/completions", "k", map[string]any{}, true, func(string) {})
+	if resp != nil || err == nil || time.Since(began) > 5*time.Second {
+		t.Fatalf("cancel must abort the wait: resp %v err %v after %v", resp, err, time.Since(began))
+	}
+}
+
+func TestSubagentToolRequest(t *testing.T) {
+	rs, _ := newReplyServer(t, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			sseSend(w, toolCallChunk(0, "c1", subagentToolName, map[string]string{"role": "reviewer", "task": "check this"}))
+		} else {
+			sseSend(w, textChunk("done"))
+		}
+	}, func(w http.ResponseWriter) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": "looks fine"}}},
+			"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 20},
+		})
+	})
+	a := newChatAgent(pOpenAI, "gpt-4o", newToolRunner(false, nil))
+	a.send(context.Background(), "review")
+	var sub map[string]any
+	for _, b := range rs.bodies() {
+		if b["model"] == "gpt-4o-mini" {
+			sub = b
+		}
+	}
+	if sub == nil {
+		t.Fatal("no subagent request on gpt-4o-mini")
+	}
+	want := `[{"content":"You are a reviewer subagent. Do the task and reply with the result only.","role":"system"},{"content":"check this","role":"user"}]`
+	if got, _ := json.Marshal(sub["messages"]); string(got) != want {
+		t.Fatalf("subagent messages %s", got)
+	}
+	if _, has := sub["tools"]; has || sub["stream"] != nil {
+		t.Fatalf("subagent gets no tools and no streaming: %v", sub)
+	}
+	if tools := toolMessages(a); len(tools) != 1 || tools[0]["content"] != "looks fine" {
+		t.Fatalf("tool result: %v", tools)
+	}
+	if len(a.Subs.list) != 1 || a.Subs.list[0].Model != "gpt-4o-mini" || a.Subs.list[0].Usage.In != 100 || !a.Subs.list[0].Priced {
+		t.Fatalf("subagent usage: %+v", a.Subs.list)
+	}
+	for p, want := range map[string]string{"openai": "gpt-4o-mini", "gemini": "gemini-2.5-flash", "openrouter": "openai/gpt-4o-mini", "claude": "haiku", "mine": "cur"} {
+		if got := subagentModel(Provider{ID: p}, "cur"); got != want {
+			t.Fatalf("subagentModel(%s) = %s", p, got)
+		}
+	}
+}
+
+func TestFastAddsReasoningEffort(t *testing.T) {
+	run := func(fast bool) map[string]any {
+		rs, _ := newReplyServer(t, func(n int, w http.ResponseWriter) { sseSend(w, textChunk("ok")) }, nil)
+		tr := newToolRunner(true, nil)
+		tr.Opts.Fast = fast
+		newChatAgent(pOpenAI, "gpt-4o", tr).send(context.Background(), "hi")
+		return rs.bodies()[0]
+	}
+	if got := run(true); got["reasoning_effort"] != "high" {
+		t.Fatalf("fast on: %v", got)
+	}
+	if got := run(false); got["reasoning_effort"] != nil {
+		t.Fatalf("fast off must not add the field: %v", got)
+	}
+	body := map[string]any{}
+	applyFast(body, Provider{ID: "mine"}, "DeepSeek-V3", false)
+	if b, _ := json.Marshal(body); string(b) != `{"thinking":{"type":"enabled"}}` {
+		t.Fatalf("deepseek: %s", b)
+	}
+	body = map[string]any{}
+	applyFast(body, pOpenAI, "gpt-5", true)
+	if b, _ := json.Marshal(body); string(b) != `{"reasoning":{"effort":"high"}}` {
+		t.Fatalf("responses: %s", b)
+	}
+	body = map[string]any{}
+	applyFast(body, pOpenRouter, "x/y", false)
+	applyFast(body, Provider{ID: "mine"}, "llama", false)
+	if b, _ := json.Marshal(body); string(b) != `{"reasoning_effort":"high"}` {
+		t.Fatalf("openrouter: %s", b)
+	}
+	body = map[string]any{}
+	applyFast(body, Provider{ID: "mine"}, "llama", false)
+	if len(body) != 0 {
+		t.Fatalf("other providers get nothing: %v", body)
+	}
+}
+
+func TestTokenColorThresholds(t *testing.T) {
+	cases := []struct{ used, window, bg int }{
+		{49, 100, 28}, {50, 100, 178}, {85, 100, 178}, {86, 100, 160}, {10, 0, 240},
+	}
+	for _, c := range cases {
+		if bg, _ := tokenColors(c.used, c.window); bg != c.bg {
+			t.Fatalf("%d/%d → bg %d, want %d", c.used, c.window, bg, c.bg)
+		}
 	}
 }

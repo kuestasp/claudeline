@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,6 +42,9 @@ func toolSchemas() []map[string]any {
 		tool("remember", "Save a short fact about the user or project to keep across sessions.", map[string]any{
 			"fact": str("The fact, in one line"),
 		}, []string{"fact"}),
+		tool(subagentToolName, "Hand a self-contained task to a subagent on a faster, cheaper model. It gets only the task (no conversation history, no tools) and returns its answer.", map[string]any{
+			"role": str("What the subagent is, e.g. reviewer or summarizer"), "task": str("The complete task, with everything it needs"),
+		}, []string{"role", "task"}),
 	}
 }
 
@@ -52,6 +56,10 @@ type ToolRunner struct {
 	aborted bool
 	// afterShell runs after every shell command (the prompt's git status can have changed).
 	afterShell func()
+	// Opts are the session's /fast, /throttle and /limit-tools settings.
+	Opts SessionOpts
+	// mu serializes what parallel calls must not do at once: the git refresh and memory appends.
+	mu sync.Mutex
 }
 
 func newToolRunner(auto bool, ask func(string) (string, bool)) *ToolRunner {
@@ -237,7 +245,9 @@ func (t *ToolRunner) run(ctx context.Context, name, argsJSON string) string {
 			code = -1
 		}
 		if t.afterShell != nil {
+			t.mu.Lock()
 			t.afterShell()
+			t.mu.Unlock()
 		}
 		return fmt.Sprintf("%s\n[exit %d%s]", outText, code, killed)
 	case "remember":
@@ -246,7 +256,10 @@ func (t *ToolRunner) run(ctx context.Context, name, argsJSON string) string {
 		if strings.TrimSpace(fact) == "" {
 			return "error: fact is required"
 		}
-		if !rememberFact(fact) {
+		t.mu.Lock()
+		saved := rememberFact(fact)
+		t.mu.Unlock()
+		if !saved {
 			return "error: could not save to memory"
 		}
 		return "remembered"

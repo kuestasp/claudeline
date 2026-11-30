@@ -73,7 +73,7 @@ private let introTips = [
     "/remember <fact> keeps it across sessions",
     "ctrl-c stops a reply",
     "/reveal shows a file in the file manager",
-    "claudeline --minimal for a one-block prompt",
+    "/minimal collapses the prompt to one block",
 ]
 
 // Top to bottom, warm.

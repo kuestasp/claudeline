@@ -95,6 +95,11 @@ let slashCommands: [SlashCommand] = [
     .init(name: "/new", args: "", help: "start a fresh conversation"),
     .init(name: "/retry", args: "", help: "resend your last message in a fresh conversation"),
     .init(name: "/yolo", args: "", help: "toggle running tools without asking"),
+    .init(name: "/fast", args: "", help: "toggle high reasoning effort (more tokens)"),
+    .init(name: "/minimal", args: "", help: "toggle the one-block prompt"),
+    .init(name: "/throttle", args: "", help: "toggle retry with backoff on 429/503"),
+    .init(name: "/limit-tools", args: "", help: "toggle capping tool output at 2 KB"),
+    .init(name: "/agent", args: "<role> <task>", help: "run a subagent on a cheaper model"),
     .init(name: "/usage", args: "", help: "Claude plan limits"),
     .init(name: "/intro", args: "", help: "replay the intro animation"),
     .init(name: "/help", args: "", help: "this list"),
@@ -108,8 +113,10 @@ final class Repl {
     private let tools: ToolRunner
     private var claude: ClaudeCodeSession
     private var chat: ChatAgent?
-    private var yolo: Bool
-    private let minimal: Bool
+    // Session toggles: not saved. Tools run without asking until /yolo turns that off.
+    private var yolo = true
+    private var minimal: Bool
+    private var fast = false, throttle = false, limitTools = false
 
     // Prompt line state: computed after a turn or a folder change, never while drawing.
     private var git: GitState?
@@ -120,14 +127,13 @@ final class Repl {
     private var lastLatency: TimeInterval?
     private var hasReplied = false
 
-    init(yolo: Bool, minimal: Bool = false) {
-        self.yolo = yolo
-        self.minimal = minimal
+    init() {
+        minimal = PromptConfig.load().minimal
         provider = Provider(rawValue: config.provider) ?? .claude
         model = config.model(for: provider)
-        tools = ToolRunner(autoApprove: yolo)
+        tools = ToolRunner(autoApprove: true)
         claude = ClaudeCodeSession(model: model)
-        if yolo { claude.permissionMode = "bypassPermissions" }
+        claude.permissionMode = "bypassPermissions"
         tools.afterShell = { [weak self] in self?.refreshGit() }
         rebuild()
     }
@@ -146,6 +152,7 @@ final class Repl {
         } else {
             chat = ChatAgent(provider: provider, model: model, tools: tools)
         }
+        syncSettings()
     }
 
     func run() async {
@@ -177,7 +184,10 @@ final class Repl {
         let info = PromptInfo(provider: provider.rawValue, model: model, git: git, cwd: FileManager.default.currentDirectoryPath,
                               contextTokens: used, contextWindow: window, sessionCostUSD: sessionCostUSD, costKnown: costKnown,
                               latency: lastLatency, hasReplied: hasReplied, yolo: yolo)
-        let segments = promptSegments(info, config: PromptConfig.load(), minimal: minimal)
+        // /minimal owns this switch for the session; prompt.json only sets where it starts.
+        var promptConfig = PromptConfig.load()
+        promptConfig.minimal = false
+        let segments = promptSegments(info, config: promptConfig, minimal: minimal)
         return renderReplPrompt(segments, ascii: ProcessInfo.processInfo.environment["CLAUDELINE_ASCII"] == "1")
     }
 
@@ -206,6 +216,7 @@ final class Repl {
         } else if let chat {
             let task = Task { await chat.send(prompt) }
             await withInterruptAsync({ task.cancel() }) { await task.value }
+            chat.takeSubagentRuns().forEach(recordSubagent)
             learnContextWindow()
             finishTurn(chat.turnUsage, claudeCost: nil, replied: chat.turnReplied, since: started)
         }
@@ -220,9 +231,14 @@ final class Repl {
         if provider != .claude {
             cost = Pricing.lookup(provider: provider.rawValue, model: model, in: Pricing.table()).map { Pricing.cost(usage, $0) }
         }
+        lastTurnCostUSD = cost ?? 0
+        book(usage, cost: cost)
+    }
+
+    /// Adds usage to the session totals and stats.json; a nil cost marks the session total as a lower bound.
+    private func book(_ usage: TurnUsage, cost: Double?) {
         sessionIn += usage.input; sessionOut += usage.output
         cacheRead += usage.cacheRead; cacheWrite += usage.cacheWrite
-        lastTurnCostUSD = cost ?? 0
         sessionCostUSD += cost ?? 0
         if cost == nil { costKnown = false }
         Stats.record(usage, costUSD: cost)
@@ -317,6 +333,19 @@ final class Repl {
             tools.autoApprove = yolo
             claude.permissionMode = yolo ? "bypassPermissions" : "acceptEdits"
             print(yolo ? c("  yolo on: tools run without asking", "31") : c("  yolo off: writes and commands ask first", "32"))
+        case "/fast":
+            fast.toggle(); syncSettings()
+            print(fast ? c("  Fast mode ON. Burns more tokens.", "33") : c("  fast mode off", "90"))
+        case "/minimal":
+            minimal.toggle()
+            print(c(minimal ? "  minimal prompt on" : "  minimal prompt off", "90"))
+        case "/throttle":
+            throttle.toggle(); syncSettings()
+            print(c(throttle ? "  throttle on: 429/503 retry with backoff" : "  throttle off", "90"))
+        case "/limit-tools":
+            limitTools.toggle(); syncSettings()
+            print(c(limitTools ? "  limit-tools on: tool output capped at 2 KB" : "  limit-tools off", "90"))
+        case "/agent": await agentCommand(arg)
         case "/login": await login(arg)
         case "/connect": await connect(args: arg.isEmpty ? [] : [arg])
         case "/logout": logout(arg)
@@ -344,6 +373,51 @@ final class Repl {
         default: print(c("  unknown command — type / for the list", "33"))
         }
         return true
+    }
+
+    /// The toggles reach the chat agent and Claude Code session, which are recreated on a model or folder change.
+    private func syncSettings() {
+        claude.fast = fast
+        chat?.fast = fast
+        chat?.throttle = throttle
+        chat?.limitTools = limitTools
+    }
+
+    /// `/agent <role> <task>`: the subagent runs outside the conversation; ctrl-c cancels it.
+    private func agentCommand(_ arg: String) async {
+        let parts = arg.split(maxSplits: 1, whereSeparator: \.isWhitespace).map(String.init)
+        guard parts.count == 2 else { print(c("  usage: /agent <role> <task>", "33")); return }
+        let (role, task) = (parts[0], parts[1].trimmingCharacters(in: .whitespaces))
+        if model.isEmpty {
+            await ensureModel()
+            guard !model.isEmpty else { return }
+        }
+        var key = ""
+        if provider != .claude {
+            guard let k = apiKey(for: provider) else {
+                print(c("  ✗ \(provider.title) not connected — /login \(provider.rawValue)", "31"))
+                return
+            }
+            key = k
+        }
+        let (p, current, fast, throttle) = (provider, model, fast, throttle)
+        let responses = chat?.useResponses ?? p.usesResponses
+        print(c("  ⏺ subagent \(role) · \(subagentModel(p, current))", "38;5;173"))
+        let run = try? await cancellable {
+            await Subagent.run(provider: p, currentModel: current, role: role, task: task, key: key,
+                               fast: fast, throttle: throttle, useResponses: responses)
+        }
+        guard let run, !workCancelled else { print(c("  ⏹ stopped", "33")); return }
+        recordSubagent(run)
+        print(run.text)
+    }
+
+    /// Subagent tokens count toward the session and stats, priced with the subagent's own model.
+    private func recordSubagent(_ run: SubagentRun) {
+        guard !run.usage.isEmpty || run.claudeCost != nil else { return }
+        let cost = run.claudeCost
+            ?? Pricing.lookup(provider: run.provider.rawValue, model: run.model, in: Pricing.table()).map { Pricing.cost(run.usage, $0) }
+        book(run.usage, cost: cost)
     }
 
     /// Opens a file in the editor, creating it from `template` first, then reloads the system message.

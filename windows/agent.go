@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Agent loop for OpenAI-compatible providers: stream a reply, run its tool calls, send results
@@ -28,6 +29,8 @@ type ChatAgent struct {
 	Replied bool
 	// pending is the usage block of the call in flight (some servers repeat it per chunk, so it overwrites).
 	pending TurnUsage
+	// Subs is the usage of the subagents the last send started.
+	Subs subUsages
 }
 
 const maxSteps = 40
@@ -79,7 +82,7 @@ func (a *ChatAgent) send(ctx context.Context, prompt string) {
 		return
 	}
 	a.refreshSystem()
-	a.Turn, a.Replied = TurnUsage{}, false
+	a.Turn, a.Replied, a.Subs.list = TurnUsage{}, false, nil
 	start := len(a.messages)
 	a.messages = append(a.messages, map[string]any{"role": "user", "content": prompt})
 
@@ -115,6 +118,10 @@ func (a *ChatAgent) send(ctx context.Context, prompt string) {
 		if len(calls) == 0 {
 			return
 		}
+		if a.canRunParallel(calls) {
+			a.runParallel(ctx, calls)
+			continue
+		}
 		denied := false
 		for _, call := range calls {
 			// ctrl-c at an approval prompt cancels the whole reply; the remaining calls still need an answer.
@@ -127,14 +134,12 @@ func (a *ChatAgent) send(ctx context.Context, prompt string) {
 				a.messages = append(a.messages, map[string]any{"role": "tool", "tool_call_id": call.ID, "content": deniedSkipMessage})
 				continue
 			}
-			println2(c("  ⏺ "+call.Name+" ", "38;5;173") + c(previewArgs(call.Arguments), "90"))
-			result := a.tools.run(ctx, call.Name, call.Arguments)
+			println2(a.callHeader(call))
+			result := a.execute(ctx, call)
 			if result == deniedResult && !a.tools.aborted {
 				result, denied = deniedMessage, true
 			}
-			first := strings.SplitN(result, "\n", 2)[0]
-			println2(c("    ⎿ "+truncate(first, 120), "90"))
-			a.messages = append(a.messages, map[string]any{"role": "tool", "tool_call_id": call.ID, "content": result})
+			a.finishCall(call, result)
 		}
 		if a.tools.aborted {
 			a.tools.aborted = false
@@ -161,6 +166,99 @@ func (a *ChatAgent) answerAfterDenial(ctx context.Context, key string) {
 	}
 	if text != "" {
 		a.messages = append(a.messages, map[string]any{"role": "assistant", "content": text})
+	}
+}
+
+// retryNotice prints a throttle retry line over the waiting line, then waits again.
+func (o *streamOutput) retryNotice(title string) func(string) {
+	return func(s string) {
+		o.clearWaiting()
+		println2(s)
+		o.wait(title)
+	}
+}
+
+// MARK: running tool calls
+
+// callHeader is the "⏺ …" line shown before a call starts.
+func (a *ChatAgent) callHeader(call toolCall) string {
+	if call.Name == subagentToolName {
+		if role, _, ok := subagentArgs(call.Arguments); ok {
+			return c("  ⏺ subagent "+role+" · "+subagentModel(a.Provider, a.Model), "38;5;173")
+		}
+	}
+	return c("  ⏺ "+call.Name+" ", "38;5;173") + c(previewArgs(call.Arguments), "90")
+}
+
+// finishCall prints the "⎿ …" line and stores the result; /limit-tools caps what the model gets.
+func (a *ChatAgent) finishCall(call toolCall, result string) {
+	if a.tools.Opts.LimitTools {
+		result = limitToolOutput(result)
+	}
+	first := strings.SplitN(result, "\n", 2)[0]
+	println2(c("    ⎿ "+truncate(first, 120), "90"))
+	a.messages = append(a.messages, map[string]any{"role": "tool", "tool_call_id": call.ID, "content": result})
+}
+
+func (a *ChatAgent) execute(ctx context.Context, call toolCall) string {
+	if call.Name == subagentToolName {
+		return a.spawnSubagent(ctx, call.Arguments)
+	}
+	return a.tools.run(ctx, call.Name, call.Arguments)
+}
+
+func subagentArgs(argsJSON string) (role, task string, ok bool) {
+	var d struct{ Role, Task string }
+	if json.Unmarshal([]byte(argsJSON), &d) != nil || strings.TrimSpace(d.Role) == "" || strings.TrimSpace(d.Task) == "" {
+		return "", "", false
+	}
+	return d.Role, d.Task, true
+}
+
+// spawnSubagent runs the spawn_subagent tool: no approval, no history, cheaper model.
+func (a *ChatAgent) spawnSubagent(ctx context.Context, argsJSON string) string {
+	role, task, ok := subagentArgs(argsJSON)
+	if !ok {
+		return "error: role and task are required"
+	}
+	res := runSubagent(ctx, a.Provider, a.Model, a.useResponses, a.tools.Opts, role, task)
+	a.Subs.add(res.SubUsage)
+	return res.Text
+}
+
+// canRunParallel: several calls in one reply run at once only when none of them needs approval.
+func (a *ChatAgent) canRunParallel(calls []toolCall) bool {
+	if len(calls) < 2 {
+		return false
+	}
+	if a.tools.AutoApprove {
+		return true
+	}
+	for _, call := range calls {
+		if !noApprovalTools[call.Name] {
+			return false
+		}
+	}
+	return true
+}
+
+// runParallel prints every call line, runs the calls concurrently, then prints and stores the results in call order.
+func (a *ChatAgent) runParallel(ctx context.Context, calls []toolCall) {
+	for _, call := range calls {
+		println2(a.callHeader(call))
+	}
+	results := make([]string, len(calls))
+	var wg sync.WaitGroup
+	for i, call := range calls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = a.execute(ctx, call)
+		}()
+	}
+	wg.Wait()
+	for i, call := range calls {
+		a.finishCall(call, results[i])
 	}
 }
 
@@ -232,10 +330,13 @@ func (a *ChatAgent) stream(ctx context.Context, key string, noTools bool) (strin
 	if a.Provider.ID == "openai" || a.Provider.ID == "openrouter" {
 		body["stream_options"] = map[string]any{"include_usage": true}
 	}
+	if a.tools.Opts.Fast {
+		applyFast(body, a.Provider, a.Model, false)
+	}
 	var o streamOutput
 	o.wait(a.Provider.Title)
 	defer o.clearWaiting()
-	resp, err := http.DefaultClient.Do(providerRequest(ctx, a.Provider, "chat/completions", key, body))
+	resp, err := doProviderRequest(ctx, a.Provider, "chat/completions", key, body, a.tools.Opts.Throttle, o.retryNotice(a.Provider.Title))
 	if err != nil {
 		return "", nil, err
 	}
@@ -352,10 +453,13 @@ func (a *ChatAgent) streamResponses(ctx context.Context, key string, noTools boo
 	if instructions != "" {
 		body["instructions"] = instructions
 	}
+	if a.tools.Opts.Fast {
+		applyFast(body, a.Provider, a.Model, true)
+	}
 	var o streamOutput
 	o.wait(a.Provider.Title)
 	defer o.clearWaiting()
-	resp, err := http.DefaultClient.Do(providerRequest(ctx, a.Provider, "responses", key, body))
+	resp, err := doProviderRequest(ctx, a.Provider, "responses", key, body, a.tools.Opts.Throttle, o.retryNotice(a.Provider.Title))
 	if err != nil {
 		return "", nil, err
 	}

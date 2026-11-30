@@ -60,6 +60,15 @@ func claudeEnv() []string {
 	return append(env, "CLAUDE_CONFIG_DIR="+claudeConfigDir())
 }
 
+// claudeEnvFor adds the /fast thinking budget to claudeEnv.
+func claudeEnvFor(fast bool) []string {
+	env := claudeEnv()
+	if fast {
+		env = append(env, "MAX_THINKING_TOKENS=31999")
+	}
+	return env
+}
+
 var (
 	loginMu     sync.Mutex
 	loginCached *bool
@@ -245,6 +254,7 @@ func claudeLogout() {
 type ClaudeSession struct {
 	Model          string
 	PermissionMode string // "acceptEdits" or "bypassPermissions"
+	Fast           bool   // /fast: Claude Code thinks with a large budget
 	SessionID      string
 	LastRefused    bool
 	// ContextTokens is what the main conversation held after the last API call; ContextWindow comes from Claude Code's result.
@@ -289,7 +299,7 @@ func (s *ClaudeSession) send(ctx context.Context, prompt string) {
 		}
 	}
 	cmd := exec.CommandContext(ctx, exe, args...)
-	cmd.Env = claudeEnv()
+	cmd.Env = claudeEnvFor(s.Fast)
 	cmd.Dir = cwd()
 	cmd.Stdin = strings.NewReader(prompt)
 	var stderr bytes.Buffer

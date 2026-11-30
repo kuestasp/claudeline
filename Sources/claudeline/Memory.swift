@@ -6,6 +6,8 @@ import Foundation
 enum Memory {
     static let maxBytes = 4096
     private static let sessionHeader = "## Session "
+    /// Parallel remember calls each read, change and rewrite the file.
+    private static let appendLock = NSLock()
     private static let maxSessions = 5
 
     static var url: URL { claudelineConfigDir.appendingPathComponent("memory.md") }
@@ -41,6 +43,7 @@ enum Memory {
         let oneLine = fact.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
         guard !oneLine.isEmpty else { return nil }
         let (clean, changed) = redact(oneLine)
+        appendLock.lock(); defer { appendLock.unlock() }
         write(cap((read(from: url).map { $0 + "\n" } ?? "") + "- " + clean), to: url)
         return changed
     }

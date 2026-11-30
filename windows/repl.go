@@ -35,6 +35,11 @@ var slashCommands = []SlashCommand{
 	{"/new", "", "start a fresh conversation"},
 	{"/retry", "", "resend your last message in a fresh conversation"},
 	{"/yolo", "", "toggle running tools without asking"},
+	{"/fast", "", "toggle high reasoning effort (more tokens)"},
+	{"/minimal", "", "toggle the one-block prompt"},
+	{"/throttle", "", "toggle retry with backoff on 429/503"},
+	{"/limit-tools", "", "toggle capping tool output at 2 KB"},
+	{"/agent", "<role> <task>", "run a subagent on a cheaper model"},
 	{"/usage", "", "Claude plan limits"},
 	{"/intro", "", "replay the intro animation"},
 	{"/help", "", "this list"},
@@ -66,21 +71,19 @@ type Repl struct {
 	windowLookups map[string]bool
 }
 
-func newRepl(yolo, minimal bool) *Repl {
-	r := &Repl{cfg: loadConfig(), yolo: yolo, editor: &LineEditor{cmds: slashCommands}, costKnown: true, promptCfg: loadPromptConfig()}
-	r.minimal = minimal || r.promptCfg.Minimal
+func newRepl() *Repl {
+	// yolo starts ON: tools (bash included) run without asking until /yolo turns it off.
+	r := &Repl{cfg: loadConfig(), yolo: true, editor: &LineEditor{cmds: slashCommands}, costKnown: true, promptCfg: loadPromptConfig()}
+	r.minimal = r.promptCfg.Minimal
 	p, ok := findProvider(r.cfg.Provider)
 	if !ok {
 		p = pClaude
 	}
 	r.provider = p
 	r.model = r.modelFor(p)
-	r.tools = newToolRunner(yolo, askLineInterruptible)
+	r.tools = newToolRunner(true, askLineInterruptible)
 	r.tools.afterShell = r.refreshGit
-	r.claude = &ClaudeSession{Model: r.model, PermissionMode: "acceptEdits"}
-	if yolo {
-		r.claude.PermissionMode = "bypassPermissions"
-	}
+	r.claude = &ClaudeSession{Model: r.model, PermissionMode: "bypassPermissions"}
 	r.rebuild(false)
 	return r
 }
@@ -167,9 +170,32 @@ func (r *Repl) send(prompt string) {
 			cost, priced := turnCost(r.provider, r.model, r.chat.Turn)
 			r.recordTurn(r.chat.Turn, cost, priced, time.Since(began))
 		}
+		for _, s := range r.chat.Subs.list {
+			r.addUsage(s.Usage, s.Cost, s.Priced)
+		}
 		r.learnContextWindow()
 	}
 	r.refreshGit()
+}
+
+// agentCommand runs /agent <role> <task>: a subagent outside the conversation, its full answer printed.
+func (r *Repl) agentCommand(arg string) {
+	role, task, _ := strings.Cut(arg, " ")
+	task = strings.TrimSpace(task)
+	if role == "" || task == "" {
+		println2(c("  usage: /agent <role> <task>", "33"))
+		return
+	}
+	ctx, stop := interruptibleContext()
+	defer stop()
+	println2(c("  ⏺ subagent "+role+" · "+subagentModel(r.provider, r.model), "38;5;173"))
+	res := runSubagent(ctx, r.provider, r.model, r.chat != nil && r.chat.useResponses, r.tools.Opts, role, task)
+	r.addUsage(res.Usage, res.Cost, res.Priced)
+	if ctx.Err() != nil {
+		println2(c("  ⏹ stopped", "33"))
+		return
+	}
+	println2(res.Text)
 }
 
 // learnContextWindow: window sizes come from /models (context_length); fetched once per provider, off the prompt's path.
@@ -272,6 +298,37 @@ func (r *Repl) command(input string) bool {
 			r.claude.PermissionMode = "acceptEdits"
 			println2(c("  yolo off: writes and commands ask first", "32"))
 		}
+	case "/fast":
+		r.tools.Opts.Fast = !r.tools.Opts.Fast
+		r.claude.Fast = r.tools.Opts.Fast
+		if r.tools.Opts.Fast {
+			println2(c("  Fast mode ON. Burns more tokens.", "33"))
+		} else {
+			println2(c("  fast mode off", "90"))
+		}
+	case "/minimal":
+		r.minimal = !r.minimal
+		if r.minimal {
+			println2(c("  minimal prompt on", "90"))
+		} else {
+			println2(c("  minimal prompt off", "90"))
+		}
+	case "/throttle":
+		r.tools.Opts.Throttle = !r.tools.Opts.Throttle
+		if r.tools.Opts.Throttle {
+			println2(c("  throttle on: 429/503 retry with backoff", "90"))
+		} else {
+			println2(c("  throttle off", "90"))
+		}
+	case "/limit-tools":
+		r.tools.Opts.LimitTools = !r.tools.Opts.LimitTools
+		if r.tools.Opts.LimitTools {
+			println2(c("  limit-tools on: tool output capped at 2 KB", "90"))
+		} else {
+			println2(c("  limit-tools off", "90"))
+		}
+	case "/agent":
+		r.agentCommand(arg)
 	case "/login":
 		r.login(arg)
 	case "/connect":

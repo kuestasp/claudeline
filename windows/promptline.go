@@ -21,6 +21,20 @@ type PromptConfig struct {
 
 func promptConfigPath() string { return filepath.Join(configDir(), "prompt.json") }
 
+// tokenColors: the tokens segment turns yellow from 50% of the context window and red above 85%;
+// 240 gray when the window is unknown.
+func tokenColors(used, window int) (bg, fg int) {
+	switch {
+	case window <= 0:
+		return 240, 255
+	case used*100 > 85*window:
+		return 160, 255
+	case used*100 >= 50*window:
+		return 178, 16
+	}
+	return 28, 16
+}
+
 // loadPromptConfig: a missing file, a missing field or malformed JSON gives the defaults;
 // unknown segment names are dropped.
 func loadPromptConfig() PromptConfig {
@@ -109,17 +123,7 @@ func (r *Repl) promptSegments() []segment {
 			if used <= 0 {
 				continue
 			}
-			bgc, fgc := 240, 255
-			if window > 0 {
-				switch pct := used * 100 / window; {
-				case pct < 50:
-					bgc, fgc = 28, 16
-				case pct < 80:
-					bgc, fgc = 178, 16
-				default:
-					bgc, fgc = 160, 255
-				}
-			}
+			bgc, fgc := tokenColors(used, window)
 			segs = append(segs, segment{bgc, fgc, formatTokens(used) + " tk"})
 		case "cost":
 			if !r.replied {
@@ -169,6 +173,13 @@ func (r *Repl) promptLine() string {
 func (r *Repl) recordTurn(u TurnUsage, cost float64, priced bool, took time.Duration) {
 	r.replied = true
 	r.lastLatency = took
+	r.lastTurnCostUSD = 0
+	r.addUsage(u, cost, priced)
+}
+
+// addUsage adds one priced (or unpriced) amount of usage to the session and stats.json:
+// a turn, or a subagent run priced with the subagent's model.
+func (r *Repl) addUsage(u TurnUsage, cost float64, priced bool) {
 	if u.zero() {
 		return
 	}
@@ -178,10 +189,9 @@ func (r *Repl) recordTurn(u TurnUsage, cost float64, priced bool, took time.Dura
 	r.cacheWrite += u.CacheWrite
 	if priced {
 		r.sessionCostUSD += cost
-		r.lastTurnCostUSD = cost
+		r.lastTurnCostUSD += cost
 	} else {
 		r.costKnown = false
-		r.lastTurnCostUSD = 0
 	}
 	recordStats(time.Now(), u, cost, priced)
 }
