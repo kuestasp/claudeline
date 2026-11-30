@@ -198,6 +198,12 @@ final class ClaudeCodeSession {
     private(set) var contextTokens: Int?
     private(set) var contextWindow: Int?
     private var activeModel: String?
+    /// Tokens and cost of the last send(), from Claude Code's result event. The cost is Claude Code's own
+    /// figure (API-price equivalent), not claudeline's price table.
+    private(set) var turnUsage = TurnUsage()
+    private(set) var turnCostUSD: Double?
+    /// True once the last send() ended in a successful result.
+    private(set) var turnReplied = false
 
     init(model: String) { self.model = model }
 
@@ -218,6 +224,9 @@ final class ClaudeCodeSession {
     /// Sends one prompt and streams Claude Code's reply to stdout.
     func send(_ prompt: String) {
         lastRefused = false
+        turnUsage = TurnUsage()
+        turnCostUSD = nil
+        turnReplied = false
         guard let claude = findClaude() else {
             print(c("  ✗ Claude Code is not installed: curl -fsSL https://claude.ai/install.sh | bash", "31"))
             return
@@ -227,7 +236,7 @@ final class ClaudeCodeSession {
         if permissionMode == "bypassPermissions" { args.append("--dangerously-skip-permissions") }
         else { args += ["--permission-mode", permissionMode] }
         if let sessionID { args += ["--resume", sessionID] }
-        if let extra = extraSystemPrompt(includeClaudeMd: false) { args += ["--append-system-prompt", extra] }
+        args += ["--append-system-prompt", claudeSystemPrompt()]
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: claude)
@@ -316,7 +325,13 @@ final class ClaudeCodeSession {
             }
             if e["is_error"] as? Bool == true {
                 print(c("  ✗ \(resultText.isEmpty ? e["subtype"] as? String ?? "error" : resultText)", "31"))
+            } else { turnReplied = true }
+            if let u = e["usage"] as? [String: Any] {
+                turnUsage = TurnUsage(input: u["input_tokens"] as? Int ?? 0, output: u["output_tokens"] as? Int ?? 0,
+                                      cacheRead: u["cache_read_input_tokens"] as? Int ?? 0,
+                                      cacheWrite: u["cache_creation_input_tokens"] as? Int ?? 0)
             }
+            if let cost = e["total_cost_usd"] as? Double { turnCostUSD = cost }
             var meta: [String] = []
             if let ms = e["duration_ms"] as? Double { meta.append(String(format: "%.1fs", ms / 1000)) }
             if let turns = e["num_turns"] as? Int { meta.append("\(turns) turn\(turns == 1 ? "" : "s")") }

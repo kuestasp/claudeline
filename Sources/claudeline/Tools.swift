@@ -16,6 +16,8 @@ let toolSchemas: [[String: Any]] = [
          ["path": str("Directory path (default .)")], required: []),
     tool("bash", "Run a shell command with zsh in the working directory. Returns stdout+stderr and exit code.",
          ["command": str("Command to run")], required: ["command"]),
+    tool("remember", "Save a short fact about the user or project to keep across sessions.",
+         ["fact": str("The fact, one short line")], required: ["fact"]),
 ]
 
 private func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
@@ -29,6 +31,10 @@ private func tool(_ name: String, _ desc: String, _ props: [String: Any], requir
 final class ToolRunner {
     var autoApprove: Bool
     private var alwaysAllowed: Set<String> = []
+    /// Answers approval questions instead of asking on the terminal (tests).
+    var approvalOverride: ((String, String) -> Bool)?
+    /// Called after every bash command finishes (the REPL refreshes its git state with it).
+    var afterShell: (() -> Void)?
 
     init(autoApprove: Bool) { self.autoApprove = autoApprove }
 
@@ -42,6 +48,7 @@ final class ToolRunner {
     private func approve(_ tool: String, _ summary: String) -> Bool {
         if Task.isCancelled { return false }
         if autoApprove || alwaysAllowed.contains(tool) { return true }
+        if let approvalOverride { return approvalOverride(tool, summary) }
         print(c("  ? allow \(tool): ", "33") + summary)
         print(c("    [y]es  [n]o  [a]lways for \(tool) > ", "33"), terminator: "")
         fflush(stdout)
@@ -64,6 +71,9 @@ final class ToolRunner {
         case "edit_file": return editFile(args)
         case "list_dir": return listDir(args)
         case "bash": return bash(args)
+        case "remember":
+            guard let fact = args["fact"] as? String else { return "error: fact is required" }
+            return rememberFact(fact) ? "remembered" : "error: fact is empty"
         default: return "error: unknown tool \(name)"
         }
     }
@@ -88,7 +98,7 @@ final class ToolRunner {
         let url = resolve(path)
         let exists = FileManager.default.fileExists(atPath: url.path)
         guard approve("write_file", "\(exists ? "overwrite" : "create") \(path) (\(content.split(separator: "\n", omittingEmptySubsequences: false).count) lines)") else {
-            return "denied by user"
+            return ChatAgent.deniedResult
         }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -106,7 +116,7 @@ final class ToolRunner {
         guard count == 1 else { return "error: old_text occurs \(count) times in \(path); it must occur exactly once" }
         let removed = old.split(separator: "\n", omittingEmptySubsequences: false).count
         let added = new.split(separator: "\n", omittingEmptySubsequences: false).count
-        guard approve("edit_file", "\(path)  " + c("-\(removed)", "31") + " " + c("+\(added)", "32")) else { return "denied by user" }
+        guard approve("edit_file", "\(path)  " + c("-\(removed)", "31") + " " + c("+\(added)", "32")) else { return ChatAgent.deniedResult }
         do {
             try text.replacingOccurrences(of: old, with: new).write(to: url, atomically: true, encoding: .utf8)
             return "edited \(path)"
@@ -126,7 +136,8 @@ final class ToolRunner {
 
     private func bash(_ a: [String: Any]) -> String {
         guard let cmd = a["command"] as? String else { return "error: command is required" }
-        guard approve("bash", c(cmd, "1")) else { return "denied by user" }
+        guard approve("bash", c(cmd, "1")) else { return ChatAgent.deniedResult }
+        defer { afterShell?() }
 
         // The command runs as leader of its own process group so a timeout or ctrl-c can kill everything it started.
         var fds: [Int32] = [0, 0]

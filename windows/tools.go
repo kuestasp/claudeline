@@ -38,6 +38,9 @@ func toolSchemas() []map[string]any {
 			"path": str("Directory path (default .)"),
 		}, []string{}),
 		tool(shellToolName, shellToolDescription, map[string]any{"command": str("Command to run")}, []string{"command"}),
+		tool("remember", "Save a short fact about the user or project to keep across sessions.", map[string]any{
+			"fact": str("The fact, in one line"),
+		}, []string{"fact"}),
 	}
 }
 
@@ -47,6 +50,8 @@ type ToolRunner struct {
 	ask           func(question string) (answer string, interrupted bool) // reads one answer line from the user
 	// aborted is set when the user pressed ctrl-c at an approval prompt: the reply is cancelled.
 	aborted bool
+	// afterShell runs after every shell command (the prompt's git status can have changed).
+	afterShell func()
 }
 
 func newToolRunner(auto bool, ask func(string) (string, bool)) *ToolRunner {
@@ -135,7 +140,7 @@ func (t *ToolRunner) run(ctx context.Context, name, argsJSON string) string {
 			verb = "overwrite"
 		}
 		if !t.approve("write_file", fmt.Sprintf("%s %s (%d lines)", verb, path, strings.Count(content, "\n")+1)) {
-			return "denied by user"
+			return deniedResult
 		}
 		os.MkdirAll(filepath.Dir(full), 0o755)
 		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
@@ -166,7 +171,7 @@ func (t *ToolRunner) run(ctx context.Context, name, argsJSON string) string {
 		}
 		summary := fmt.Sprintf("%s  %s %s", path, c(fmt.Sprintf("-%d", strings.Count(old, "\n")+1), "31"), c(fmt.Sprintf("+%d", strings.Count(repl, "\n")+1), "32"))
 		if !t.approve("edit_file", summary) {
-			return "denied by user"
+			return deniedResult
 		}
 		if err := os.WriteFile(full, []byte(strings.Replace(text, old, repl, 1)), 0o644); err != nil {
 			return "error: " + err.Error()
@@ -197,7 +202,7 @@ func (t *ToolRunner) run(ctx context.Context, name, argsJSON string) string {
 			return "error: command is required"
 		}
 		if !t.approve(shellToolName, c(command, "1")) {
-			return "denied by user"
+			return deniedResult
 		}
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
@@ -231,7 +236,20 @@ func (t *ToolRunner) run(ctx context.Context, name, argsJSON string) string {
 		} else if err != nil {
 			code = -1
 		}
+		if t.afterShell != nil {
+			t.afterShell()
+		}
 		return fmt.Sprintf("%s\n[exit %d%s]", outText, code, killed)
+	case "remember":
+		// No approval prompt: a one-line note in claudeline's own memory file changes nothing outside it.
+		fact, _ := str("fact")
+		if strings.TrimSpace(fact) == "" {
+			return "error: fact is required"
+		}
+		if !rememberFact(fact) {
+			return "error: could not save to memory"
+		}
+		return "remembered"
 	}
 	return "error: unknown tool " + name
 }

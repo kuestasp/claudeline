@@ -77,7 +77,12 @@ let slashCommands: [SlashCommand] = [
     .init(name: "/project remove", args: "[name]", help: "forget a saved project (the folder isn't touched)"),
     .init(name: "/cd", args: "<path>", help: "change folder without saving it"),
     .init(name: "/init", args: "[ai]", help: "write AGENTS.md from the build files (ai: let the model write it)"),
-    .init(name: "/agents", args: "", help: "show the AGENTS.md the agent is following"),
+    .init(name: "/agents", args: "", help: "edit AGENTS.md (creates it from the build files if missing)"),
+    .init(name: "/claude", args: "", help: "edit CLAUDE.md"),
+    .init(name: "/memory", args: "[clear]", help: "edit or clear what claudeline remembers across sessions"),
+    .init(name: "/remember", args: "<fact>", help: "save a fact to memory"),
+    .init(name: "/reveal", args: "[path]", help: "show a file or folder in the file manager"),
+    .init(name: "/stats", args: "", help: "token and cost totals: today, 7 days, all time"),
     .init(name: "/system", args: "[edit|off]", help: "your own system prompt (SYSTEM.md), used with every model"),
     .init(name: "/model", args: "[name]", help: "pick a model, or set one (openai:gpt-5 switches provider too)"),
     .init(name: "/models", args: "[provider]", help: "print every model you can use"),
@@ -104,14 +109,26 @@ final class Repl {
     private var claude: ClaudeCodeSession
     private var chat: ChatAgent?
     private var yolo: Bool
+    private let minimal: Bool
 
-    init(yolo: Bool) {
+    // Prompt line state: computed after a turn or a folder change, never while drawing.
+    private var git: GitState?
+    private var sessionIn = 0, sessionOut = 0, cacheRead = 0, cacheWrite = 0
+    private var sessionCostUSD = 0.0, lastTurnCostUSD = 0.0
+    /// False once any turn had no price: the session total is then a lower bound and shows as "$?".
+    private var costKnown = true
+    private var lastLatency: TimeInterval?
+    private var hasReplied = false
+
+    init(yolo: Bool, minimal: Bool = false) {
         self.yolo = yolo
+        self.minimal = minimal
         provider = Provider(rawValue: config.provider) ?? .claude
         model = config.model(for: provider)
         tools = ToolRunner(autoApprove: yolo)
         claude = ClaudeCodeSession(model: model)
         if yolo { claude.permissionMode = "bypassPermissions" }
+        tools.afterShell = { [weak self] in self?.refreshGit() }
         rebuild()
     }
 
@@ -138,11 +155,11 @@ final class Repl {
         playIntro()
         banner()
         guard await requireLogin() else { return }
+        refreshGit()
         let editor = LineEditor(commands: slashCommands)
         while true {
             print()
-            let prompt = c("✻ \(provider.rawValue)", "1;38;5;173") + c(" · \(model) · \(projectLabel())", "90")
-                + contextLabel() + (yolo ? c(" · yolo", "31") : "") + c(" ❯ ", "1;38;5;173")
+            let prompt = promptLine()
             guard let line = editor.read(prompt: prompt) else { return }   // ctrl-d
             let input = line.trimmingCharacters(in: .whitespaces)
             if input.isEmpty { continue }
@@ -150,9 +167,21 @@ final class Repl {
                 if await command(input) == false { return }
                 continue
             }
+            if let fact = Memory.fact(inMessage: input) { rememberFact(fact) }
             await send(input)
         }
     }
+
+    private func promptLine() -> String {
+        let (used, window) = contextUsage()
+        let info = PromptInfo(provider: provider.rawValue, model: model, git: git, cwd: FileManager.default.currentDirectoryPath,
+                              contextTokens: used, contextWindow: window, sessionCostUSD: sessionCostUSD, costKnown: costKnown,
+                              latency: lastLatency, hasReplied: hasReplied, yolo: yolo)
+        let segments = promptSegments(info, config: PromptConfig.load(), minimal: minimal)
+        return renderReplPrompt(segments, ascii: ProcessInfo.processInfo.environment["CLAUDELINE_ASCII"] == "1")
+    }
+
+    private func refreshGit() { git = gitState(at: FileManager.default.currentDirectoryPath) }
 
     private var lastPrompt: String?
 
@@ -162,9 +191,12 @@ final class Repl {
             guard !model.isEmpty else { return }
         }
         lastPrompt = prompt
+        let started = Date()
+        defer { refreshGit() }   // a turn may have changed the working tree
         if provider == .claude {
             let session = claude
             withInterrupt({ session.cancel() }) { session.send(prompt) }
+            finishTurn(claude.turnUsage, claudeCost: claude.turnCostUSD, replied: claude.turnReplied, since: started)
             if claude.lastRefused {
                 // Usually a false positive triggered by something earlier in the conversation.
                 print(c("  Claude's safety check stopped this reply. If it was a normal request:", "33"))
@@ -175,21 +207,31 @@ final class Repl {
             let task = Task { await chat.send(prompt) }
             await withInterruptAsync({ task.cancel() }) { await task.value }
             learnContextWindow()
+            finishTurn(chat.turnUsage, claudeCost: nil, replied: chat.turnReplied, since: started)
         }
     }
 
-    /// "ctx NN%" from the last reply's own usage numbers; tokens only when the window size is unknown.
-    private func contextLabel() -> String {
-        let used: Int?, window: Int?
-        if provider == .claude {
-            (used, window) = (claude.contextTokens, claude.contextWindow)
-        } else {
-            (used, window) = (chat?.contextTokens, ContextWindows.lookup(provider, model))
+    /// Adds a finished turn to the session totals and to stats.json. Claude Code reports its own cost;
+    /// every other provider is priced from the table (pricing.json over the seed), or counted as unpriced.
+    private func finishTurn(_ usage: TurnUsage, claudeCost: Double?, replied: Bool, since started: Date) {
+        if replied { hasReplied = true; lastLatency = Date().timeIntervalSince(started) }
+        guard !usage.isEmpty || claudeCost != nil else { return }
+        var cost = claudeCost
+        if provider != .claude {
+            cost = Pricing.lookup(provider: provider.rawValue, model: model, in: Pricing.table()).map { Pricing.cost(usage, $0) }
         }
-        guard let used, used > 0 else { return "" }
-        guard let window, window > 0 else { return c(" · ctx \(used >= 1000 ? "\(used / 1000)k" : "\(used)")", "90") }
-        let pct = used * 100 / window
-        return c(" · ctx \(pct)%", pct > 80 ? "31" : "90")
+        sessionIn += usage.input; sessionOut += usage.output
+        cacheRead += usage.cacheRead; cacheWrite += usage.cacheWrite
+        lastTurnCostUSD = cost ?? 0
+        sessionCostUSD += cost ?? 0
+        if cost == nil { costKnown = false }
+        Stats.record(usage, costUSD: cost)
+    }
+
+    /// Tokens the last reply left in context, and the model's window when known.
+    private func contextUsage() -> (used: Int?, window: Int?) {
+        provider == .claude ? (claude.contextTokens, claude.contextWindow)
+                            : (chat?.contextTokens, ContextWindows.lookup(provider, model))
     }
 
     private var windowLookups: Set<String> = []
@@ -290,12 +332,47 @@ final class Repl {
             guard !arg.isEmpty else { print(c("  usage: /cd <path>", "33")); break }
             changeDirectory(arg)
         case "/init": await initAgents(arg)
-        case "/agents":
-            if let rules = projectInstructions() { print(rules) } else { print(c("  no AGENTS.md here — /init writes one", "90")) }
+        case "/agents": editProjectFile(agentsFileName, template: agentsScaffold(at: FileManager.default.currentDirectoryPath))
+        case "/claude": editProjectFile("CLAUDE.md", template: "# CLAUDE.md\n\n")
+        case "/memory": editMemory(arg)
+        case "/remember":
+            guard !arg.isEmpty else { print(c("  usage: /remember <fact>", "33")); break }
+            if rememberFact(arg) { chat?.refreshSystem() }
+        case "/reveal": revealInFinder(arg.isEmpty ? FileManager.default.currentDirectoryPath : arg)
+        case "/stats": Stats.lines(Stats.load()).forEach { print($0) }
         case "/system": editSystemPrompt(arg)
         default: print(c("  unknown command — type / for the list", "33"))
         }
         return true
+    }
+
+    /// Opens a file in the editor, creating it from `template` first, then reloads the system message.
+    private func editProjectFile(_ name: String, template: @autoclosure () -> String) {
+        let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(name)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            do { try template().write(to: url, atomically: true, encoding: .utf8) } catch {
+                print(c("  ✗ can't write \(name): \(error.localizedDescription)", "31"))
+                return
+            }
+        }
+        openInEditor(url.path)
+        chat?.refreshSystem()
+        print(c("  ✓ \(name) reloaded", "32"))
+    }
+
+    private func editMemory(_ arg: String) {
+        if arg == "clear" {
+            Memory.clear()
+            chat?.refreshSystem()
+            print(c("  memory cleared", "90"))
+            return
+        }
+        let url = Memory.url
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+        openInEditor(url.path)
+        chat?.refreshSystem()
+        print(c("  ✓ memory.md reloaded", "32"))
     }
 
     private func editSystemPrompt(_ arg: String) {
@@ -339,6 +416,7 @@ final class Repl {
         guard let path = resolveDirectory(raw) else { print(c("  ✗ not a folder: \(raw)", "31")); return }
         guard FileManager.default.changeCurrentDirectoryPath(path) else { print(c("  ✗ can't open \(path)", "31")); return }
         rebuild()
+        refreshGit()
         print(c("  📁 \(projectLabel())  ·  new conversation  ·  ", "90")
               + c(projectInstructions() != nil ? "AGENTS.md loaded" : "no AGENTS.md — /init", "90"))
     }

@@ -135,6 +135,14 @@ enum CustomProviders {
         try? save(list)
     }
 
+    /// Records which API answered when nothing is saved yet ("chat"); never overrides a saved choice.
+    static func setAPIIfEmpty(_ api: String, for id: String) {
+        var list = load()
+        guard let i = list.firstIndex(where: { $0.id == id }), (list[i].api ?? "").isEmpty else { return }
+        list[i].api = api
+        try? save(list)
+    }
+
     static func remove(id: String) throws -> Bool {
         let list = load()
         guard list.contains(where: { $0.id == id }) else { return false }

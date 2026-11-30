@@ -42,37 +42,52 @@ func renderPowerline(segs []segment, g glyphs) string {
 	return b.String()
 }
 
-func gitSegment(dir string, g glyphs) (segment, bool) {
+type gitInfo struct {
+	branch        string
+	ahead, behind int
+	dirty         bool
+}
+
+// gitStatus reads the branch and whether the work tree is dirty; ok=false outside a git repository.
+func gitStatus(dir string) (gitInfo, bool) {
 	cmd := exec.Command("git", "-C", dir, "--no-optional-locks", "status", "--porcelain=v2", "--branch")
 	out, err := cmd.Output()
 	if err != nil {
-		return segment{}, false
+		return gitInfo{}, false
 	}
-	branch, oid, dirty, ahead, behind := "?", "", false, 0, 0
+	g, oid := gitInfo{branch: "?"}, ""
 	for _, line := range strings.Split(string(out), "\n") {
 		switch {
 		case strings.HasPrefix(line, "# branch.head "):
-			branch = strings.TrimPrefix(line, "# branch.head ")
+			g.branch = strings.TrimPrefix(line, "# branch.head ")
 		case strings.HasPrefix(line, "# branch.oid "):
 			oid = strings.TrimPrefix(line, "# branch.oid ")
 		case strings.HasPrefix(line, "# branch.ab "):
-			fmt.Sscanf(strings.TrimPrefix(line, "# branch.ab "), "+%d -%d", &ahead, &behind)
+			fmt.Sscanf(strings.TrimPrefix(line, "# branch.ab "), "+%d -%d", &g.ahead, &g.behind)
 		case line != "" && !strings.HasPrefix(line, "#"):
-			dirty = true
+			g.dirty = true
 		}
 	}
-	if branch == "(detached)" && len(oid) >= 7 {
-		branch = oid[:7]
+	if g.branch == "(detached)" && len(oid) >= 7 {
+		g.branch = oid[:7]
 	}
-	text := g.branch + branch
-	if ahead > 0 {
-		text += fmt.Sprintf(" ↑%d", ahead)
+	return g, true
+}
+
+func gitSegment(dir string, g glyphs) (segment, bool) {
+	info, ok := gitStatus(dir)
+	if !ok {
+		return segment{}, false
 	}
-	if behind > 0 {
-		text += fmt.Sprintf(" ↓%d", behind)
+	text := g.branch + info.branch
+	if info.ahead > 0 {
+		text += fmt.Sprintf(" ↑%d", info.ahead)
+	}
+	if info.behind > 0 {
+		text += fmt.Sprintf(" ↓%d", info.behind)
 	}
 	color := 70
-	if dirty {
+	if info.dirty {
 		text += " ±"
 		color = 214
 	}

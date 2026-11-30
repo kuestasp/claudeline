@@ -97,7 +97,7 @@ func doctorCheck(ctx context.Context, p Provider, model string) doctorLine {
 		if !errors.As(err, &me) || !me.missing || len(p.Pinned) == 0 {
 			return doctorLine{false, strings.Join(steps, " · ") + " ✓ · " + err.Error()}
 		}
-		steps = append(steps, "no /models")
+		steps = append(steps, "hand-typed, skipped")
 	} else {
 		steps = append(steps, "/models")
 	}
@@ -149,10 +149,13 @@ func probeCompletion(ctx context.Context, p Provider, key, model string) (string
 			return "", err
 		}
 		if code == 200 {
+			if p.Custom && p.API == "" {
+				setCustomProviderAPI(p.ID, "chat")
+			}
 			return "chat", nil
 		}
 		if !wantsResponsesAPI(code, raw) {
-			return "", fmt.Errorf("chat/completions HTTP %d: %s", code, apiErrorMessage(raw))
+			return "", fmt.Errorf("%s chat/completions HTTP %d: %s", p.Title, code, apiErrorMessage(raw))
 		}
 	}
 	// 16 is the Responses API's minimum for max_output_tokens.
@@ -161,7 +164,7 @@ func probeCompletion(ctx context.Context, p Provider, key, model string) (string
 		return "", err
 	}
 	if code != 200 {
-		return "", fmt.Errorf("responses HTTP %d: %s", code, apiErrorMessage(raw))
+		return "", fmt.Errorf("%s responses HTTP %d: %s", p.Title, code, apiErrorMessage(raw))
 	}
 	if p.Custom {
 		setCustomProviderAPI(p.ID, "responses")

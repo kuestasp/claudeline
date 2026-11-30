@@ -23,6 +23,11 @@ type ChatAgent struct {
 	useResponses bool
 	// ContextTokens is what the last reply's usage block reported: what the next request starts from.
 	ContextTokens int
+	// Turn sums the usage of every API call of the last send; Replied says a reply came back.
+	Turn    TurnUsage
+	Replied bool
+	// pending is the usage block of the call in flight (some servers repeat it per chunk, so it overwrites).
+	pending TurnUsage
 }
 
 const maxSteps = 40
@@ -34,13 +39,35 @@ func newChatAgent(p Provider, model string, tools *ToolRunner) *ChatAgent {
 }
 
 func (a *ChatAgent) reset() {
-	system := fmt.Sprintf(`You are a coding agent in the user's terminal on %s. Working directory: %s
-Do what the user asks, directly. Use the tools to inspect and change files and run commands; don't guess file contents. Prefer edit_file for small changes. Keep answers short and concrete.`, platformName, cwd())
-	if extra := extraSystemPrompt(true); extra != "" {
-		system += "\n\n" + extra
-	}
-	a.messages = []map[string]any{{"role": "system", "content": system}}
+	a.messages = []map[string]any{{"role": "system", "content": systemPrompt(a.Provider, a.Model)}}
 	a.ContextTokens = 0
+}
+
+// refreshSystem rebuilds the system message in place (memory, AGENTS.md, SYSTEM.md or the model may
+// have changed) without touching the conversation.
+func (a *ChatAgent) refreshSystem() {
+	a.messages[0]["content"] = systemPrompt(a.Provider, a.Model)
+}
+
+// Tool results the model sees after the user refused a call.
+const (
+	deniedResult      = "denied by user"
+	deniedMessage     = "User denied this command. Do not try again. Stop and ask the user what they meant."
+	deniedSkipMessage = "Not run: the user denied an earlier call."
+)
+
+// commitUsage adds the finished call's usage to the turn.
+func (a *ChatAgent) commitUsage() {
+	a.Turn.add(a.pending)
+	a.pending = TurnUsage{}
+}
+
+func (a *ChatAgent) streamFailed(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		println2(c("\n  ⏹ stopped", "33"))
+	} else {
+		println2(c("\n  ✗ "+a.Provider.Title+": "+friendlyErr(err), "31"))
+	}
 }
 
 type toolCall struct{ ID, Name, Arguments string }
@@ -51,6 +78,8 @@ func (a *ChatAgent) send(ctx context.Context, prompt string) {
 		println2(c("  ✗ "+a.Provider.Title+" not connected — /login "+a.Provider.ID, "31"))
 		return
 	}
+	a.refreshSystem()
+	a.Turn, a.Replied = TurnUsage{}, false
 	start := len(a.messages)
 	a.messages = append(a.messages, map[string]any{"role": "user", "content": prompt})
 
@@ -59,13 +88,10 @@ func (a *ChatAgent) send(ctx context.Context, prompt string) {
 			println2(c("\n  ⏹ stopped", "33"))
 			return
 		}
-		text, calls, err := a.stream(ctx, key)
+		text, calls, err := a.stream(ctx, key, false)
+		a.commitUsage()
 		if err != nil {
-			if ctx.Err() != nil {
-				println2(c("\n  ⏹ stopped", "33"))
-			} else {
-				println2(c("\n  ✗ "+a.Provider.Title+": "+friendlyErr(err), "31"))
-			}
+			a.streamFailed(ctx, err)
 			// Nothing came back for this prompt: drop it so a resend doesn't duplicate it.
 			if step == 0 {
 				a.messages = a.messages[:start]
@@ -85,17 +111,27 @@ func (a *ChatAgent) send(ctx context.Context, prompt string) {
 			assistant["tool_calls"] = tc
 		}
 		a.messages = append(a.messages, assistant)
+		a.Replied = true
 		if len(calls) == 0 {
 			return
 		}
+		denied := false
 		for _, call := range calls {
 			// ctrl-c at an approval prompt cancels the whole reply; the remaining calls still need an answer.
 			if a.tools.aborted {
 				a.messages = append(a.messages, map[string]any{"role": "tool", "tool_call_id": call.ID, "content": "cancelled by user"})
 				continue
 			}
+			// After a refusal nothing else of this reply runs: a model that retries a denied command is the loop to stop.
+			if denied {
+				a.messages = append(a.messages, map[string]any{"role": "tool", "tool_call_id": call.ID, "content": deniedSkipMessage})
+				continue
+			}
 			println2(c("  ⏺ "+call.Name+" ", "38;5;173") + c(previewArgs(call.Arguments), "90"))
 			result := a.tools.run(ctx, call.Name, call.Arguments)
+			if result == deniedResult && !a.tools.aborted {
+				result, denied = deniedMessage, true
+			}
 			first := strings.SplitN(result, "\n", 2)[0]
 			println2(c("    ⎿ "+truncate(first, 120), "90"))
 			a.messages = append(a.messages, map[string]any{"role": "tool", "tool_call_id": call.ID, "content": result})
@@ -105,8 +141,27 @@ func (a *ChatAgent) send(ctx context.Context, prompt string) {
 			println2(c("\n  ⏹ stopped", "33"))
 			return
 		}
+		if denied {
+			a.answerAfterDenial(ctx, key)
+			return
+		}
 	}
 	println2(c(fmt.Sprintf("  ✗ stopped after %d tool steps", maxSteps), "33"))
+}
+
+// answerAfterDenial makes the one request that follows a refusal: tool_choice none forces a text
+// answer (the model asks what the user meant). Tool calls in that reply are ignored.
+func (a *ChatAgent) answerAfterDenial(ctx context.Context, key string) {
+	println2(c("  ✋ denied — asking the model to check with you", "33"))
+	text, _, err := a.stream(ctx, key, true)
+	a.commitUsage()
+	if err != nil {
+		a.streamFailed(ctx, err)
+		return
+	}
+	if text != "" {
+		a.messages = append(a.messages, map[string]any{"role": "assistant", "content": text})
+	}
 }
 
 // streamOutput is the terminal side of a streamed reply: the waiting line, dimmed reasoning, then the answer.
@@ -164,11 +219,15 @@ func providerRequest(ctx context.Context, p Provider, path, key string, body map
 	return req
 }
 
-func (a *ChatAgent) stream(ctx context.Context, key string) (string, []toolCall, error) {
+// stream sends the conversation; noTools sets tool_choice "none" so the model must answer in text.
+func (a *ChatAgent) stream(ctx context.Context, key string, noTools bool) (string, []toolCall, error) {
 	if a.useResponses {
-		return a.streamResponses(ctx, key)
+		return a.streamResponses(ctx, key, noTools)
 	}
 	body := map[string]any{"model": a.Model, "messages": a.messages, "tools": toolSchemas(), "stream": true}
+	if noTools {
+		body["tool_choice"] = "none"
+	}
 	// Without this OpenAI and OpenRouter leave usage out of streamed replies; other servers may reject the field.
 	if a.Provider.ID == "openai" || a.Provider.ID == "openrouter" {
 		body["stream_options"] = map[string]any{"include_usage": true}
@@ -186,10 +245,11 @@ func (a *ChatAgent) stream(ctx context.Context, key string) (string, []toolCall,
 		if wantsResponsesAPI(resp.StatusCode, raw) {
 			o.clearWaiting()
 			a.switchToResponses()
-			return a.streamResponses(ctx, key)
+			return a.streamResponses(ctx, key, noTools)
 		}
 		return "", nil, fmt.Errorf("%s returned HTTP %d: %s", a.Provider.Title, resp.StatusCode, apiErrorMessage(raw))
 	}
+	a.rememberAPI("chat")
 
 	var text strings.Builder
 	calls := map[int]*toolCall{}
@@ -283,9 +343,12 @@ func (a *ChatAgent) stream(ctx context.Context, key string) (string, []toolCall,
 }
 
 // streamResponses sends the same conversation to /responses: input items, system prompt as instructions.
-func (a *ChatAgent) streamResponses(ctx context.Context, key string) (string, []toolCall, error) {
+func (a *ChatAgent) streamResponses(ctx context.Context, key string, noTools bool) (string, []toolCall, error) {
 	instructions, input := responsesInput(a.messages)
 	body := map[string]any{"model": a.Model, "input": input, "tools": responsesToolSchemas(toolSchemas()), "stream": true}
+	if noTools {
+		body["tool_choice"] = "none"
+	}
 	if instructions != "" {
 		body["instructions"] = instructions
 	}
@@ -380,9 +443,18 @@ func (a *ChatAgent) streamResponses(ctx context.Context, key string) (string, []
 	return text.String(), a.completeCalls(calls), nil
 }
 
+// rememberAPI saves which API a custom endpoint answered on, once, so the next session starts there.
+func (a *ChatAgent) rememberAPI(api string) {
+	if a.Provider.Custom && a.Provider.API == "" {
+		a.Provider.API = api
+		setCustomProviderAPI(a.Provider.ID, api)
+	}
+}
+
 func (a *ChatAgent) switchToResponses() {
 	a.useResponses = true
 	if a.Provider.Custom {
+		a.Provider.API = "responses"
 		setCustomProviderAPI(a.Provider.ID, "responses")
 	}
 	println2(c("  ↻ "+a.Provider.Title+" wants the Responses API — using /responses", "90"))
@@ -390,14 +462,25 @@ func (a *ChatAgent) switchToResponses() {
 
 // usageBlock: chat completions name the fields prompt/completion, the Responses API input/output.
 type usageBlock struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	InputTokens      int `json:"input_tokens"`
-	OutputTokens     int `json:"output_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	InputTokens         int `json:"input_tokens"`
+	OutputTokens        int `json:"output_tokens"`
+	TotalTokens         int `json:"total_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	InputTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
 }
 
 func (a *ChatAgent) recordUsage(u usageBlock) {
+	a.pending = TurnUsage{
+		In:        u.PromptTokens + u.InputTokens,
+		Out:       u.CompletionTokens + u.OutputTokens,
+		CacheRead: u.PromptTokensDetails.CachedTokens + u.InputTokensDetails.CachedTokens,
+	}
 	n := u.TotalTokens
 	if n == 0 {
 		n = u.PromptTokens + u.CompletionTokens + u.InputTokens + u.OutputTokens

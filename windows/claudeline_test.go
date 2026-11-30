@@ -14,6 +14,18 @@ import (
 	"time"
 )
 
+// Every test gets a throwaway config dir: nothing here may read or write the user's real one.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "claudeline-test-*")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("CLAUDELINE_CONFIG_DIR", dir)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func TestSlashSuggestions(t *testing.T) {
 	got := slashSuggestions("/mo", slashCommands)
 	if len(got) != 2 || got[0].Name != "/model" || got[1].Name != "/models" {
@@ -297,7 +309,6 @@ func TestAgentsScaffold(t *testing.T) {
 	}
 }
 
-
 // CLAUDELINE_CONFIG_DIR must win over the home directory, or a test run rewrites the user's real config.
 func TestConfigDirOverride(t *testing.T) {
 	dir := t.TempDir()
@@ -318,5 +329,420 @@ func TestConfigDirOverride(t *testing.T) {
 	}
 	if loadConfig().Provider != "openai" {
 		t.Fatal("config not read back from the override dir")
+	}
+}
+
+// MARK: batch: denial loop, cost, memory, prompt line, system prompt
+
+func sseSend(w io.Writer, v any) { b, _ := json.Marshal(v); fmt.Fprintf(w, "data: %s\n\n", b) }
+
+func toolCallChunk(index int, id, name string, args any) map[string]any {
+	a, _ := json.Marshal(args)
+	return map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{
+		map[string]any{"index": index, "id": id, "function": map[string]any{"name": name, "arguments": string(a)}}}}}}}
+}
+
+// A refused call: the rest of the reply isn't run, the model gets exactly one more request with
+// tool_choice none, and whatever tool calls come back from it are dropped.
+func TestDenialStopsTheLoop(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "a.txt"), filepath.Join(dir, "b.txt")
+	var requests []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		data, _ := io.ReadAll(r.Body)
+		json.Unmarshal(data, &body)
+		requests = append(requests, body)
+		if len(requests) == 1 {
+			sseSend(w, toolCallChunk(0, "c1", "write_file", map[string]string{"path": first, "content": "x"}))
+			sseSend(w, toolCallChunk(1, "c2", "write_file", map[string]string{"path": second, "content": "y"}))
+		} else {
+			sseSend(w, map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "What did you mean?"}}}})
+			sseSend(w, toolCallChunk(0, "c3", "write_file", map[string]string{"path": second, "content": "z"}))
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	t.Setenv("CLAUDELINE_OPENAI_BASE_URL", srv.URL)
+	t.Setenv("OPENAI_API_KEY", "test")
+	asked := 0
+	a := newChatAgent(pOpenAI, "gpt-test", newToolRunner(false, func(string) (string, bool) { asked++; return "n", false }))
+	a.send(context.Background(), "write two files")
+
+	for _, f := range []string{first, second} {
+		if _, err := os.Stat(f); err == nil {
+			t.Fatalf("%s was written", f)
+		}
+	}
+	if asked != 1 {
+		t.Fatalf("asked %d times, want 1 (second call must not even prompt)", asked)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("want 2 requests, got %d", len(requests))
+	}
+	if _, has := requests[0]["tool_choice"]; has {
+		t.Fatal("first request must not set tool_choice")
+	}
+	if requests[1]["tool_choice"] != "none" {
+		t.Fatalf("tool_choice = %v, want none", requests[1]["tool_choice"])
+	}
+	var tools []string
+	for _, m := range a.messages {
+		switch m["role"] {
+		case "tool":
+			tools = append(tools, m["content"].(string))
+		}
+	}
+	want := []string{deniedMessage, deniedSkipMessage}
+	if strings.Join(tools, "|") != strings.Join(want, "|") {
+		t.Fatalf("tool messages %q, want %q", tools, want)
+	}
+	if deniedMessage != "User denied this command. Do not try again. Stop and ask the user what they meant." || deniedSkipMessage != "Not run: the user denied an earlier call." {
+		t.Fatal("denial strings changed")
+	}
+	last := a.messages[len(a.messages)-1]
+	if last["role"] != "assistant" || last["content"] != "What did you mean?" || last["tool_calls"] != nil {
+		t.Fatalf("final message %v: tool calls from the forced answer must not be stored", last)
+	}
+}
+
+func TestPriceLookupAndCost(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	if p, ok := lookupPrice("openai", "gpt-4o"); !ok || p.In != 2.50 || p.Out != 10.00 || p.CacheRead != 1.25 {
+		t.Fatalf("exact: %+v %v", p, ok)
+	}
+	// Another provider serving the same model, and a vendor-prefixed id.
+	if p, ok := lookupPrice("mygateway", "gpt-4o-mini"); !ok || p.In != 0.15 {
+		t.Fatalf("by model part: %+v %v", p, ok)
+	}
+	if p, ok := lookupPrice("openrouter", "openai/gpt-4o"); !ok || p.In != 2.50 {
+		t.Fatalf("vendor prefix: %+v %v", p, ok)
+	}
+	if _, ok := lookupPrice("openai", "mystery-1"); ok {
+		t.Fatal("unknown model must be unpriced")
+	}
+	// 800 fresh + 200 cached input, 100 out: (800*2.5 + 200*1.25 + 100*10) / 1e6
+	got := costUSD(Price{2.50, 10.00, 1.25, 0}, TurnUsage{In: 1000, Out: 100, CacheRead: 200})
+	if want := (800*2.5 + 200*1.25 + 100*10.0) / 1e6; got < want-1e-12 || got > want+1e-12 {
+		t.Fatalf("cost = %v, want %v", got, want)
+	}
+	// No cache price: cached tokens cost the input price; cache writes likewise.
+	got = costUSD(Price{In: 1, Out: 2}, TurnUsage{In: 100, Out: 10, CacheRead: 40, CacheWrite: 5})
+	if want := (60*1.0 + 40*1.0 + 5*1.0 + 10*2.0) / 1e6; got < want-1e-12 || got > want+1e-12 {
+		t.Fatalf("fallback cost = %v, want %v", got, want)
+	}
+	// pricing.json overrides the seed and adds models; entries without in/out are ignored.
+	os.WriteFile(pricingPath(), []byte(`{"openai:gpt-4o":{"in":1,"out":2},"x:mine":{"in":3,"out":4,"cacheRead":0.5,"cacheWrite":6},"x:broken":{"in":3}}`), 0o600)
+	if p, _ := lookupPrice("openai", "gpt-4o"); p.In != 1 || p.Out != 2 {
+		t.Fatalf("override: %+v", p)
+	}
+	if p, ok := lookupPrice("x", "mine"); !ok || p.CacheWrite != 6 {
+		t.Fatalf("user entry: %+v %v", p, ok)
+	}
+	if _, ok := lookupPrice("x", "broken"); ok {
+		t.Fatal("entry without out must be ignored")
+	}
+	if cost, priced := turnCost(pOpenAI, "mystery-1", TurnUsage{In: 5}); priced || cost != 0 {
+		t.Fatalf("unpriced turn: %v %v", cost, priced)
+	}
+}
+
+func TestFormatTokens(t *testing.T) {
+	cases := map[int]string{0: "0", 842: "842", 999: "999", 1000: "1k", 12400: "12.4k", 12449: "12.4k", 999999: "1M", 1_200_000: "1.2M", 1_000_000: "1M"}
+	for n, want := range cases {
+		if got := formatTokens(n); got != want {
+			t.Errorf("formatTokens(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestStatsRecordAndLines(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.Local)
+	recordStats(now, TurnUsage{In: 1000, Out: 200, CacheRead: 300}, 0.0142, true)
+	recordStats(now, TurnUsage{In: 500, Out: 50}, 0, false)
+	recordStats(now.AddDate(0, 0, -3), TurnUsage{In: 2000, Out: 100}, 0.5, true)
+	recordStats(now.AddDate(0, 0, -30), TurnUsage{In: 10, Out: 10}, 1, true)
+	lines := statsLines(now)
+	want := []string{
+		"  today      1.5k in · 250 out · 300 cached · $0.0142 (+1 unpriced)",
+		"  7 days     3.5k in · 350 out · 300 cached · $0.5142 (+1 unpriced)",
+		"  all time   3.5k in · 360 out · 300 cached · $1.5142 (+1 unpriced)",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+	if st, err := os.Stat(statsPath()); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("stats.json: %v %v", st, err)
+	}
+}
+
+func TestMemorySecretFilterAndCap(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	redacted, ok := appendMemory("uses key sk-abcdefghijklmnopqrstuvwxyz0123 and\nBearer abc.def-ghi here")
+	if !ok || !redacted {
+		t.Fatalf("redacted=%v ok=%v", redacted, ok)
+	}
+	if got := loadMemory(); got != "- uses key [redacted] and Bearer [redacted] here" {
+		t.Fatalf("memory = %q", got)
+	}
+	if r, _ := appendMemory("plain fact"); r {
+		t.Fatal("nothing to redact")
+	}
+	if _, ok := appendMemory("   "); ok {
+		t.Fatal("blank fact saved")
+	}
+	// Over the cap: oldest facts go first, whole lines only.
+	os.Remove(memoryPath())
+	for i := 0; i < 200; i++ {
+		appendMemory(fmt.Sprintf("fact number %03d padded to a realistic length for a note", i))
+	}
+	text := loadMemory()
+	data, _ := os.ReadFile(memoryPath())
+	if len(data) > memoryMaxBytes {
+		t.Fatalf("memory is %d bytes", len(data))
+	}
+	lines := strings.Split(text, "\n")
+	if lines[len(lines)-1] != "- fact number 199 padded to a realistic length for a note" || !strings.HasPrefix(lines[0], "- fact number ") {
+		t.Fatalf("newest must stay, lines whole: first %q last %q", lines[0], lines[len(lines)-1])
+	}
+	if strings.Contains(text, "fact number 000 ") {
+		t.Fatal("oldest fact should have been dropped")
+	}
+}
+
+func TestMemoryKeepsLastFiveSessions(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	appendMemory("likes tabs")
+	for i := 1; i <= 7; i++ {
+		appendSessionSummary(fmt.Sprintf("2026-11-%02d", i), fmt.Sprintf("worked on thing %d with Bearer secrettoken", i))
+	}
+	appendMemory("late fact")
+	text := loadMemory()
+	if n := strings.Count(text, "## Session "); n != 5 {
+		t.Fatalf("%d sessions kept:\n%s", n, text)
+	}
+	if strings.Contains(text, "2026-11-02") || !strings.Contains(text, "## Session 2026-11-03") || !strings.Contains(text, "## Session 2026-11-07") {
+		t.Fatalf("wrong sessions kept:\n%s", text)
+	}
+	if strings.Contains(text, "secrettoken") {
+		t.Fatal("session summary not filtered")
+	}
+	if !strings.HasPrefix(text, "- likes tabs\n- late fact\n\n## Session 2026-11-03") {
+		t.Fatalf("facts must stay above the sessions:\n%s", text)
+	}
+}
+
+func TestMemoryFactFromMessage(t *testing.T) {
+	cases := map[string]string{"remember I use zsh": "I use zsh", "Remember: tabs": "tabs", "REMEMBER THAT x is y": "x is y", "remember:no space": "no space"}
+	for in, want := range cases {
+		if got, ok := memoryFactFromMessage(in); !ok || got != want {
+			t.Errorf("%q → %q %v", in, got, ok)
+		}
+	}
+	for _, in := range []string{"remembering things", "please remember this", "remember"} {
+		if _, ok := memoryFactFromMessage(in); ok {
+			t.Errorf("%q must not match", in)
+		}
+	}
+}
+
+func TestRememberToolNeedsNoApproval(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	tr := newToolRunner(false, func(string) (string, bool) { t.Fatal("remember must not ask"); return "", false })
+	if res := tr.run(context.Background(), "remember", `{"fact":"prefers go"}`); res != "remembered" {
+		t.Fatalf("got %q", res)
+	}
+	if loadMemory() != "- prefers go" {
+		t.Fatalf("memory = %q", loadMemory())
+	}
+	if res := tr.run(context.Background(), "remember", `{}`); !strings.HasPrefix(res, "error:") {
+		t.Fatalf("missing fact: %q", res)
+	}
+}
+
+func TestPromptConfig(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	if cfg := loadPromptConfig(); cfg.Minimal || strings.Join(cfg.Segments, ",") != "provider,model,git,cwd,tokens,cost,latency" {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+	os.WriteFile(promptConfigPath(), []byte(`{"segments":["model","bogus","cwd"],"minimal":true}`), 0o600)
+	if cfg := loadPromptConfig(); !cfg.Minimal || strings.Join(cfg.Segments, ",") != "model,cwd" {
+		t.Fatalf("parsed: %+v", cfg)
+	}
+	os.WriteFile(promptConfigPath(), []byte(`{"minimal":true}`), 0o600)
+	if cfg := loadPromptConfig(); !cfg.Minimal || len(cfg.Segments) != 7 {
+		t.Fatalf("missing segments field must default: %+v", cfg)
+	}
+	os.WriteFile(promptConfigPath(), []byte(`{not json`), 0o600)
+	if cfg := loadPromptConfig(); cfg.Minimal || len(cfg.Segments) != 7 {
+		t.Fatalf("malformed: %+v", cfg)
+	}
+}
+
+func TestPromptSegmentsAndRendering(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	r := &Repl{provider: pOpenAI, model: "gpt-4o", promptCfg: PromptConfig{Segments: defaultPromptSegments}, costKnown: true,
+		git: gitInfo{branch: "main", dirty: true}, inGit: true, yolo: true}
+	r.chat = newChatAgent(pOpenAI, "gpt-4o", newToolRunner(false, nil))
+	text := func(segs []segment) string {
+		var parts []string
+		for _, s := range segs {
+			parts = append(parts, s.text)
+		}
+		return strings.Join(parts, "|")
+	}
+	// Before the first reply: no tokens, cost or latency.
+	if got := text(r.promptSegments()); !strings.HasPrefix(got, "✻ openai|gpt-4o|main*|") || !strings.HasSuffix(got, "|yolo") || strings.Contains(got, "tk") || strings.Contains(got, "$") {
+		t.Fatalf("before reply: %s", got)
+	}
+	r.chat.ContextTokens = 12400
+	r.replied, r.lastLatency, r.sessionCostUSD = true, 1234*time.Millisecond, 0.01424
+	segs := r.promptSegments()
+	got := text(segs)
+	if !strings.Contains(got, "|12.4k tk|$0.0142|1.2s|yolo") {
+		t.Fatalf("after reply: %s", got)
+	}
+	for _, s := range segs {
+		if s.text == "12.4k tk" && s.bg != 240 {
+			t.Fatalf("unknown window must use bg 240, got %d", s.bg)
+		}
+		if s.text == "main*" && s.bg != 214 {
+			t.Fatalf("dirty git bg %d", s.bg)
+		}
+	}
+	r.costKnown = false
+	if got := text(r.promptSegments()); !strings.Contains(got, "|$?|") {
+		t.Fatalf("unpriced: %s", got)
+	}
+	r.minimal = true
+	if got := text(r.promptSegments()); got != "gpt-4o" {
+		t.Fatalf("minimal: %q", got)
+	}
+	// Rendering (stdout is not a terminal under go test, so no escape codes).
+	if got := renderReplPrompt([]segment{{173, 16, "a"}, {238, 252, "b"}}, false); got != " a \ue0b0 b \ue0b0 ❯ " {
+		t.Fatalf("powerline: %q", got)
+	}
+	if got := renderReplPrompt([]segment{{173, 16, "a"}, {238, 252, "b"}}, true); got != " a  b  > " {
+		t.Fatalf("ascii: %q", got)
+	}
+}
+
+func TestCwdLabel(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	sep := string(filepath.Separator)
+	cases := map[string]string{
+		home:                                     "~",
+		home + sep + "claudeline":                "~/claudeline",
+		home + sep + "a" + sep + "b" + sep + "c": "b/c",
+		sep + "usr" + sep + "local" + sep + "bin": "local/bin",
+	}
+	for in, want := range cases {
+		if got := cwdLabel(in); got != want {
+			t.Errorf("cwdLabel(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSystemPromptSections(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	proj := t.TempDir()
+	wd, _ := os.Getwd()
+	os.Chdir(proj)
+	defer os.Chdir(wd)
+	os.WriteFile(filepath.Join(proj, "AGENTS.md"), []byte("agents text"), 0o644)
+	os.WriteFile(userSystemPromptPath(), []byte("user text"), 0o600)
+	appendMemory("memory text")
+
+	got := systemPrompt(pOpenAI, "o3-mini")
+	marks := []string{"You are a coding agent in the user's terminal on ", "If the user's input is ambiguous, gibberish, or unclear, ask ONE clarifying question.",
+		"If a tool call is denied by the user, halt the turn immediately and ask for guidance.",
+		"When a choice is obvious, pick the obvious option and say which.\nYour reasoning streams to the user first, dimmed; keep it brief and put the answer after it.",
+		"# Memory (keep across sessions)\n\n- memory text", "# Project instructions (AGENTS.md / CLAUDE.md)\n\n# AGENTS.md\n\nagents text", "user text"}
+	prev := -1
+	for _, m := range marks {
+		i := strings.Index(got, m)
+		if i < 0 || i <= prev {
+			t.Fatalf("%q missing or out of order in:\n%s", m, got)
+		}
+		prev = i
+	}
+	if !strings.Contains(got, "Working directory: "+cwd()+"\nDo what the user asks") {
+		t.Fatalf("base layout:\n%s", got)
+	}
+	// Registers by provider/model.
+	if g := systemPrompt(pGemini, "gemini-2.5-pro"); strings.Contains(g, "obvious") || strings.Contains(g, "reasoning streams") {
+		t.Fatal("gemini gets no register line")
+	}
+	if g := systemPrompt(pOpenAI, "gpt-4o"); !strings.Contains(g, "obvious") || strings.Contains(g, "reasoning streams") {
+		t.Fatal("gpt-4o: openai line only (\"4o\" is not o4)")
+	}
+	if !isReasoningModel("deepseek-r1") || !isReasoningModel("kimi-k2-thinking") || !isReasoningModel("GLM-5.3") || isReasoningModel("gpt-4o") {
+		t.Fatal("reasoning model detection")
+	}
+	// Claude variant: no base, terse line, no CLAUDE.md (Claude Code loads it).
+	claude := claudeAppendPrompt()
+	if strings.Contains(claude, "You are a coding agent") || !strings.Contains(claude, "Be a terse pair programmer.") || !strings.Contains(claude, "ask ONE clarifying question") {
+		t.Fatalf("claude variant:\n%s", claude)
+	}
+	os.WriteFile(filepath.Join(proj, "CLAUDE.md"), []byte("claude md"), 0o644)
+	if strings.Contains(claudeAppendPrompt(), "claude md") || !strings.Contains(systemPrompt(pOpenAI, "gpt-4o"), "claude md") {
+		t.Fatal("CLAUDE.md goes to API providers only")
+	}
+}
+
+// The system message is rebuilt each turn, so a memory change reaches the model without losing history.
+func TestChatAgentRefreshesSystemMessage(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sseSend(w, map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "ok"}}},
+			"usage": map[string]any{"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": map[string]any{"cached_tokens": 400}}})
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	t.Setenv("CLAUDELINE_OPENAI_BASE_URL", srv.URL)
+	t.Setenv("OPENAI_API_KEY", "test")
+	a := newChatAgent(pOpenAI, "gpt-test", newToolRunner(true, nil))
+	a.send(context.Background(), "one")
+	appendMemory("new fact")
+	a.send(context.Background(), "two")
+	if sys := a.messages[0]["content"].(string); !strings.Contains(sys, "- new fact") {
+		t.Fatalf("system message not refreshed: %s", sys)
+	}
+	if len(a.messages) != 5 {
+		t.Fatalf("history lost: %d messages", len(a.messages))
+	}
+	if a.Turn != (TurnUsage{In: 1000, Out: 50, CacheRead: 400}) || !a.Replied {
+		t.Fatalf("turn usage %+v replied %v", a.Turn, a.Replied)
+	}
+}
+
+// Claude Code's result event carries the turn's tokens and its own cost.
+func TestClaudeResultUsage(t *testing.T) {
+	s := &ClaudeSession{Model: "sonnet"}
+	mid := false
+	s.handleEvent([]byte(`{"type":"result","result":"done","total_cost_usd":0.0421,"usage":{"input_tokens":12,"output_tokens":34,"cache_read_input_tokens":560,"cache_creation_input_tokens":78}}`), &mid)
+	if s.Turn != (TurnUsage{In: 12, Out: 34, CacheRead: 560, CacheWrite: 78}) || !s.TurnCostOK || s.TurnCost != 0.0421 || !s.Replied {
+		t.Fatalf("%+v cost %v ok %v", s.Turn, s.TurnCost, s.TurnCostOK)
+	}
+}
+
+// A custom endpoint that answers /chat/completions gets api "chat" saved once.
+func TestCustomProviderRemembersChatAPI(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sseSend(w, map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "hi"}}}})
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	t.Setenv("CLAUDELINE_MYAPI_BASE_URL", srv.URL)
+	saveCustomProviders([]CustomProviderConfig{{ID: "myapi", Title: "My API", BaseURL: "https://example.invalid/v1", Models: []string{"m"}}})
+	secretSave("myapi", "k")
+	p, _ := findProvider("myapi")
+	a := newChatAgent(p, "m", newToolRunner(true, nil))
+	a.send(context.Background(), "hello")
+	if got := loadCustomProviders()[0].API; got != "chat" {
+		t.Fatalf("api = %q, want chat", got)
 	}
 }

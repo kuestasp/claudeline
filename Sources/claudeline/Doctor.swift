@@ -45,7 +45,7 @@ func doctorCheck(_ p: Provider, model: String) async -> DoctorLine {
         guard (error as? ProviderError)?.endpointMissing == true, !p.pinnedModels.isEmpty else {
             return DoctorLine(ok: false, detail: steps.joined(separator: " · ") + " ✓ · " + friendlyError(error))
         }
-        steps.append("no /models")
+        steps.append("hand-typed, skipped")
     }
     guard !model.isEmpty else { return DoctorLine(ok: false, detail: steps.joined(separator: " · ") + " ✓ · no model set — /model") }
     do {
@@ -81,14 +81,17 @@ func probeCompletion(_ p: Provider, key: String, model: String) async throws -> 
         if code == 400, body.contains("max_completion_tokens") {
             (code, body) = try await post("chat/completions", ["model": model, "messages": messages, "max_completion_tokens": 4])
         }
-        if code == 200 { return "chat" }
+        if code == 200 {
+            if p.isCustom { CustomProviders.setAPIIfEmpty("chat", for: p.rawValue) }
+            return "chat"
+        }
         guard wantsResponsesAPI(code: code, body: body) else {
-            throw ProviderError(description: "chat/completions HTTP \(code): \(apiErrorMessage(body))")
+            throw ProviderError(description: "\(p.title) chat/completions HTTP \(code): \(apiErrorMessage(body))")
         }
     }
     // 16 is the Responses API's minimum for max_output_tokens.
     let (code, body) = try await post("responses", ["model": model, "input": "ping", "max_output_tokens": 16])
-    guard code == 200 else { throw ProviderError(description: "responses HTTP \(code): \(apiErrorMessage(body))") }
+    guard code == 200 else { throw ProviderError(description: "\(p.title) responses HTTP \(code): \(apiErrorMessage(body))") }
     if p.isCustom { CustomProviders.setAPI("responses", for: p.rawValue) }
     return "responses"
 }

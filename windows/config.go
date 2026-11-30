@@ -142,17 +142,6 @@ func userSystemPrompt() string {
 	return strings.TrimSpace(string(data))
 }
 
-// extraSystemPrompt: the user's SYSTEM.md, then instruction files.
-func extraSystemPrompt(includeClaudeMd bool) string {
-	var parts []string
-	for _, p := range []string{userSystemPrompt(), projectContextPrompt(includeClaudeMd)} {
-		if p != "" {
-			parts = append(parts, p)
-		}
-	}
-	return strings.Join(parts, "\n\n")
-}
-
 func initPrompt(exists bool) string {
 	verb := "Create AGENTS.md"
 	keep := ""

@@ -10,34 +10,56 @@ final class ChatAgent {
     private var messages: [[String: Any]] = []
     private let maxSteps = 40
     private var useResponses: Bool
+    private var chatConfirmed = false
     /// Tokens the last reply reported in its usage block: what the next request starts from.
     private(set) var contextTokens: Int?
+    /// Tokens the last send() used, summed over its API calls.
+    private(set) var turnUsage = TurnUsage()
+    /// True once the last send() got an answer from the model.
+    private(set) var turnReplied = false
+    private var callUsage = TurnUsage()
 
-    init(provider: Provider, model: String, tools: ToolRunner) {
+    static let deniedResult = "denied by user"
+    static let deniedForModel = "User denied this command. Do not try again. Stop and ask the user what they meant."
+    static let skippedAfterDenial = "Not run: the user denied an earlier call."
+
+    /// Replaces the network and the system prompt (tests): gets the request's messages and tool_choice.
+    var transport: (([[String: Any]], String?) async throws -> Reply)?
+    private let systemBuilder: ((Provider, String) -> String)?
+
+    init(provider: Provider, model: String, tools: ToolRunner, systemBuilder: ((Provider, String) -> String)? = nil) {
         self.provider = provider
         self.model = model
         self.tools = tools
+        self.systemBuilder = systemBuilder
         useResponses = provider.usesResponses
         reset()
     }
 
+    private func system() -> String {
+        systemBuilder?(provider, model) ?? systemPrompt(provider: provider, model: model)
+    }
+
     func reset() {
-        let cwd = FileManager.default.currentDirectoryPath
-        var system = """
-        You are a coding agent in the user's terminal on macOS. Working directory: \(cwd)
-        Do what the user asks, directly. Use the tools to inspect and change files and run commands; \
-        don't guess file contents. Prefer edit_file for small changes. Keep answers short and concrete.
-        """
-        if let extra = extraSystemPrompt(includeClaudeMd: true) { system += "\n\n" + extra }
-        messages = [["role": "system", "content": system]]
+        messages = [["role": "system", "content": system()]]
         contextTokens = nil
     }
 
+    /// Picks up edits to memory, AGENTS.md / CLAUDE.md and SYSTEM.md (or a model change) without losing the conversation.
+    func refreshSystem() {
+        guard messages.first?["role"] as? String == "system" else { return }
+        messages[0]["content"] = system()
+    }
+
     func send(_ prompt: String) async {
-        guard let key = apiKey(for: provider) else {
+        turnUsage = TurnUsage()
+        turnReplied = false
+        let key: String
+        if transport != nil { key = "" } else if let k = apiKey(for: provider) { key = k } else {
             print(c("  ✗ \(provider.title) not connected — /login \(provider.rawValue)", "31"))
             return
         }
+        refreshSystem()
         let startCount = messages.count
         messages.append(["role": "user", "content": prompt])
 
@@ -58,6 +80,7 @@ final class ChatAgent {
                 if step == 0 { messages.removeSubrange(startCount...) }
                 return
             }
+            turnReplied = true
             var assistant: [String: Any] = ["role": "assistant", "content": reply.text.isEmpty ? NSNull() : reply.text]
             if !reply.calls.isEmpty {
                 assistant["tool_calls"] = reply.calls.map {
@@ -67,19 +90,43 @@ final class ChatAgent {
             messages.append(assistant)
             if reply.calls.isEmpty { return }
 
+            var denied = false
             for call in reply.calls {
                 // After ctrl-c every call still needs a tool message, but none may run.
                 if Task.isCancelled {
                     messages.append(["role": "tool", "tool_call_id": call.id, "content": "interrupted by user"])
                     continue
                 }
+                // A denial ends the reply's tool calls: the rest are answered without running.
+                if denied {
+                    messages.append(["role": "tool", "tool_call_id": call.id, "content": ChatAgent.skippedAfterDenial])
+                    continue
+                }
                 print(c("  ⏺ \(call.name) ", "38;5;173") + c(preview(call.arguments), "90"))
-                let result = tools.run(call.name, call.arguments)
+                var result = tools.run(call.name, call.arguments)
+                // ctrl-c at the approval prompt also reads as a denial; that is an interruption, not an answer.
+                if result == ChatAgent.deniedResult {
+                    if Task.isCancelled { result = "interrupted by user" } else { denied = true; result = ChatAgent.deniedForModel }
+                }
                 print(c("    ⎿ " + (result.split(separator: "\n").first.map(String.init) ?? "").prefix(120), "90"))
                 messages.append(["role": "tool", "tool_call_id": call.id, "content": result])
             }
+            if denied { await askAfterDenial(key: key); return }
         }
         print(c("  ✗ stopped after \(maxSteps) tool steps", "33"))
+    }
+
+    /// One more request with tools switched off, so the model has to answer in text instead of retrying.
+    /// Any tool calls it still makes are ignored.
+    private func askAfterDenial(key: String) async {
+        print(c("  ✋ denied — asking the model to check with you", "33"))
+        do {
+            let reply = try await stream(key: key, toolChoice: "none")
+            if !reply.text.isEmpty { messages.append(["role": "assistant", "content": reply.text]) }
+        } catch {
+            let message = error is ProviderError ? friendlyError(error) : "\(provider.title): \(friendlyError(error))"
+            print(Task.isCancelled ? c("\n  ⏹ stopped", "33") : c("\n  ✗ \(message)", "31"))
+        }
     }
 
     // MARK: - Streaming
@@ -87,12 +134,35 @@ final class ChatAgent {
     struct ToolCall { var id: String; var name: String; var arguments: String }
     struct Reply { var text = ""; var calls: [ToolCall] = [] }
 
-    private func stream(key: String) async throws -> Reply {
-        if useResponses { return try await streamResponses(key: key) }
+    /// One model request; `toolChoice` "none" forces a text answer. Usage is added to the turn's total.
+    private func stream(key: String, toolChoice: String? = nil) async throws -> Reply {
+        if let transport { return try await transport(messages, toolChoice) }
+        callUsage = TurnUsage()
+        let reply = useResponses ? try await streamResponses(key: key, toolChoice: toolChoice)
+                                 : try await streamChat(key: key, toolChoice: toolChoice)
+        turnUsage.add(callUsage)
+        return reply
+    }
+
+    static func chatBody(provider: Provider, model: String, messages: [[String: Any]], toolChoice: String?) -> [String: Any] {
         var body: [String: Any] = ["model": model, "messages": messages, "tools": toolSchemas, "stream": true]
         // Without this OpenAI and OpenRouter leave usage out of streamed replies; other servers may reject the field.
         if provider == .openai || provider == .openrouter { body["stream_options"] = ["include_usage": true] }
-        let req = try providerRequest(provider, path: "chat/completions", key: key, body: body)
+        if let toolChoice { body["tool_choice"] = toolChoice }
+        return body
+    }
+
+    static func responsesBody(model: String, messages: [[String: Any]], toolChoice: String?) -> [String: Any] {
+        let (instructions, input) = responsesInput(messages)
+        var body: [String: Any] = ["model": model, "input": input, "tools": responsesToolSchemas(toolSchemas), "stream": true]
+        if !instructions.isEmpty { body["instructions"] = instructions }
+        if let toolChoice { body["tool_choice"] = toolChoice }
+        return body
+    }
+
+    private func streamChat(key: String, toolChoice: String?) async throws -> Reply {
+        let req = try providerRequest(provider, path: "chat/completions", key: key,
+                                      body: ChatAgent.chatBody(provider: provider, model: model, messages: messages, toolChoice: toolChoice))
 
         var out = StreamOutput()
         out.wait(for: provider.title)
@@ -104,11 +174,16 @@ final class ChatAgent {
             if wantsResponsesAPI(code: code, body: body) {
                 out.clearWaiting()
                 switchToResponses()
-                return try await streamResponses(key: key)
+                return try await streamResponses(key: key, toolChoice: toolChoice)
             }
             throw ProviderError(description: "\(provider.title) returned HTTP \(code): \(apiErrorMessage(body))")
         }
 
+        // This endpoint answers chat completions: remember it so a later session needn't probe.
+        if provider.isCustom, !chatConfirmed {
+            chatConfirmed = true
+            CustomProviders.setAPIIfEmpty("chat", for: provider.rawValue)
+        }
         var reply = Reply()
         var calls: [Int: ToolCall] = [:]
         for try await line in bytes.lines {
@@ -117,7 +192,7 @@ final class ChatAgent {
             if payload == "[DONE]" { break }
             guard let obj = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else { continue }
             if let err = obj["error"] as? [String: Any] {
-                throw ProviderError(description: err["message"] as? String ?? "stream error")
+                throw ProviderError(description: "\(provider.title): \(err["message"] as? String ?? "stream error")")
             }
             // The usage chunk arrives last, with no choices.
             if let usage = obj["usage"] as? [String: Any] { recordUsage(usage) }
@@ -150,11 +225,9 @@ final class ChatAgent {
     }
 
     /// Responses API (/responses): same conversation, sent as input items with the system prompt as instructions.
-    private func streamResponses(key: String) async throws -> Reply {
-        let (instructions, input) = responsesInput(messages)
-        var body: [String: Any] = ["model": model, "input": input, "tools": responsesToolSchemas(toolSchemas), "stream": true]
-        if !instructions.isEmpty { body["instructions"] = instructions }
-        let req = try providerRequest(provider, path: "responses", key: key, body: body)
+    private func streamResponses(key: String, toolChoice: String?) async throws -> Reply {
+        let req = try providerRequest(provider, path: "responses", key: key,
+                                      body: ChatAgent.responsesBody(model: model, messages: messages, toolChoice: toolChoice))
 
         var out = StreamOutput()
         out.wait(for: provider.title)
@@ -207,9 +280,18 @@ final class ChatAgent {
 
     /// Chat completions name the fields prompt/completion, the Responses API input/output.
     private func recordUsage(_ u: [String: Any]) {
+        callUsage = ChatAgent.parseUsage(u)
         if let total = u["total_tokens"] as? Int, total > 0 { contextTokens = total; return }
         let sum = ((u["prompt_tokens"] ?? u["input_tokens"]) as? Int ?? 0) + ((u["completion_tokens"] ?? u["output_tokens"]) as? Int ?? 0)
         if sum > 0 { contextTokens = sum }
+    }
+
+    /// The four token counts of a usage block. Cached tokens are part of the input count, not on top of it.
+    static func parseUsage(_ u: [String: Any]) -> TurnUsage {
+        let details = (u["prompt_tokens_details"] ?? u["input_tokens_details"]) as? [String: Any]
+        return TurnUsage(input: (u["prompt_tokens"] ?? u["input_tokens"]) as? Int ?? 0,
+                         output: (u["completion_tokens"] ?? u["output_tokens"]) as? Int ?? 0,
+                         cacheRead: details?["cached_tokens"] as? Int ?? 0, cacheWrite: 0)
     }
 
     /// Some providers (Gemini) omit tool call ids; the API still needs one to pair results.

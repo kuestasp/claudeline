@@ -19,7 +19,10 @@ const installPS1 = "https://raw.githubusercontent.com/kuestasp/claudeline/main/i
 func usageText() string {
 	return c("✻ claudeline", "1;38;5;173") + ` — coding agent for ` + platformName + `
 
-  claudeline [--yolo]          open the coding agent (Claude subscription, OpenAI, Gemini, OpenRouter)
+  claudeline [--yolo] [--minimal] [--no-anim]
+                               open the coding agent (Claude subscription, OpenAI, Gemini, OpenRouter)
+                               --yolo runs tools without asking · --minimal shows only [model] in the
+                               prompt · --no-anim skips the intro animation
   claudeline status            account, plan limits, today's usage
   claudeline update            download and install the latest version
   claudeline login / logout    sign in or out of your Claude account (browser)
@@ -34,6 +37,7 @@ func usageText() string {
   claudeline font              install the icon font and set it in Windows Terminal (also done on first start)
 
   CLAUDELINE_NO_INTRO=1        skip the intro animation
+  CLAUDELINE_NO_ANIM=1         same as --no-anim
   CLAUDELINE_ASCII=1           prompt without Nerd Font glyphs
 `
 }
@@ -67,6 +71,16 @@ func hasFlag(args []string, name string) bool {
 	return false
 }
 
+// isReplArgs: no arguments, or only the REPL's own flags in any order.
+func isReplArgs(args []string) bool {
+	for _, a := range args {
+		if a != "--yolo" && a != "--minimal" && a != "--no-anim" {
+			return false
+		}
+	}
+	return true
+}
+
 func main() {
 	enableVT()
 	defer restoreConsole()
@@ -75,9 +89,15 @@ func main() {
 	if len(args) > 0 {
 		first = args[0]
 	}
+	if isReplArgs(args) {
+		// Set before the REPL starts: the intro reads it.
+		if hasFlag(args, "--no-anim") {
+			os.Setenv("CLAUDELINE_NO_ANIM", "1")
+		}
+		newRepl(hasFlag(args, "--yolo"), hasFlag(args, "--minimal")).run()
+		return
+	}
 	switch first {
-	case "", "--yolo":
-		newRepl(first == "--yolo").run()
 	case "status":
 		ok := cmdAccount()
 		out("\n")

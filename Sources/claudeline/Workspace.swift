@@ -43,12 +43,6 @@ func userSystemPrompt() -> String? {
     return trimmed.isEmpty ? nil : trimmed
 }
 
-/// Everything claudeline adds to the model's system prompt: the user's SYSTEM.md, then instruction files.
-func extraSystemPrompt(includeClaudeMd: Bool) -> String? {
-    let parts = [userSystemPrompt(), projectContextPrompt(includeClaudeMd: includeClaudeMd)].compactMap { $0 }
-    return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
-}
-
 /// Prompt that makes the current model write AGENTS.md, like Claude Code's /init.
 func initPrompt(exists: Bool) -> String {
     """

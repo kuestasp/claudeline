@@ -168,12 +168,20 @@ func killProcessTree(cmd *exec.Cmd) {
 const shellToolName = "powershell"
 const shellToolDescription = "Run a PowerShell command in the working directory. Returns output and exit code."
 
-func editorCommand(path string) *exec.Cmd {
-	if e := os.Getenv("EDITOR"); e != "" {
-		parts := splitEditor(e)
-		return exec.Command(parts[0], append(parts[1:], path)...)
-	}
+func defaultEditorCommand(path string) *exec.Cmd {
 	return exec.Command("notepad.exe", path)
+}
+
+// revealCommand selects path in File Explorer; the caller starts it detached. Explorer wants
+// `/select,<path>` as one argument with its own quoting, so the command line is given verbatim,
+// and the window must stay visible (detach() hides it).
+func revealCommand(path string) *exec.Cmd {
+	cmd := exec.Command("explorer.exe")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine:       `explorer.exe /select,"` + path + `"`,
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
+	}
+	return cmd
 }
 
 // MARK: secrets — Windows Credential Manager (generic credentials, per user).

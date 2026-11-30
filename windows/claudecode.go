@@ -251,6 +251,11 @@ type ClaudeSession struct {
 	ContextTokens int
 	ContextWindow int
 	activeModel   string
+	// The last send's usage from Claude Code's result event, and its own cost figure (TurnCostOK: it gave one).
+	Turn       TurnUsage
+	TurnCost   float64
+	TurnCostOK bool
+	Replied    bool
 }
 
 func (s *ClaudeSession) reset() { s.SessionID = ""; s.ContextTokens = 0 }
@@ -258,6 +263,7 @@ func (s *ClaudeSession) reset() { s.SessionID = ""; s.ContextTokens = 0 }
 // send streams one reply. Cancelling ctx (ctrl-c) stops Claude Code.
 func (s *ClaudeSession) send(ctx context.Context, prompt string) {
 	s.LastRefused = false
+	s.Turn, s.TurnCost, s.TurnCostOK, s.Replied = TurnUsage{}, 0, false, false
 	exe, ok := findClaude()
 	if !ok {
 		println2(c("  ✗ "+claudeInstallHint, "31"))
@@ -273,7 +279,7 @@ func (s *ClaudeSession) send(ctx context.Context, prompt string) {
 		args = append(args, "--resume", s.SessionID)
 	}
 	// Multi-line text goes through a file and stdin, never the command line (safe quoting on Windows).
-	if extra := extraSystemPrompt(false); extra != "" {
+	if extra := claudeAppendPrompt(); extra != "" {
 		f, err := os.CreateTemp("", "claudeline-system-*.md")
 		if err == nil {
 			f.WriteString(extra)
@@ -426,6 +432,15 @@ func (s *ClaudeSession) handleEvent(line []byte, midLine *bool) {
 				suffix = ""
 			}
 			meta = append(meta, fmt.Sprintf("%d turn%s", int(t), suffix))
+		}
+		s.Replied = true
+		// Claude Code's result counts the whole turn, all API calls and subagents included.
+		if u, ok := e["usage"].(map[string]any); ok {
+			n := func(k string) int { v, _ := u[k].(float64); return int(v) }
+			s.Turn = TurnUsage{In: n("input_tokens"), Out: n("output_tokens"), CacheRead: n("cache_read_input_tokens"), CacheWrite: n("cache_creation_input_tokens")}
+		}
+		if usd, ok := e["total_cost_usd"].(float64); ok {
+			s.TurnCost, s.TurnCostOK = usd, true
 		}
 		if usd, ok := e["total_cost_usd"].(float64); ok && usd > 0 {
 			// Claude Code's estimate at API prices; a subscription isn't charged per reply.

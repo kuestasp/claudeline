@@ -89,12 +89,16 @@ func killProcessTree(cmd *exec.Cmd) {
 const shellToolName = "bash"
 const shellToolDescription = "Run a shell command with zsh in the working directory. Returns output and exit code."
 
-func editorCommand(path string) *exec.Cmd {
-	if e := os.Getenv("EDITOR"); e != "" {
-		parts := splitEditor(e)
-		return exec.Command(parts[0], append(parts[1:], path)...)
-	}
-	return exec.Command("nano", path)
+// defaultEditorCommand: TextEdit, waiting until the file is closed.
+func defaultEditorCommand(path string) *exec.Cmd {
+	return exec.Command("/usr/bin/open", "-e", "-W", path)
+}
+
+// revealCommand shows path in Finder; the caller starts it detached.
+func revealCommand(path string) *exec.Cmd {
+	cmd := exec.Command("/usr/bin/open", "-R", path)
+	detach(cmd)
+	return cmd
 }
 
 // MARK: secrets — test build only: a 0600 JSON file. The Windows build uses Credential Manager.

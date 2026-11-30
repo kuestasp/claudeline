@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Interactive agent session: `claudeline` with no arguments.
@@ -16,7 +17,12 @@ var slashCommands = []SlashCommand{
 	{"/project remove", "[name]", "forget a saved project (the folder isn't touched)"},
 	{"/cd", "<path>", "change folder without saving it"},
 	{"/init", "[ai]", "write AGENTS.md from the build files (ai: let the model write it)"},
-	{"/agents", "", "show the AGENTS.md the agent is following"},
+	{"/agents", "", "edit AGENTS.md (creates it from the build files if missing)"},
+	{"/claude", "", "edit CLAUDE.md"},
+	{"/memory", "[clear]", "edit or clear what claudeline remembers across sessions"},
+	{"/remember", "<fact>", "save a fact to memory"},
+	{"/reveal", "[path]", "show a file or folder in the file manager"},
+	{"/stats", "", "token and cost totals: today, 7 days, all time"},
 	{"/system", "[edit|off]", "your own system prompt (SYSTEM.md), used with every model"},
 	{"/model", "[name]", "pick a model, or set one (openai:gpt-5 switches provider too)"},
 	{"/models", "[provider]", "print every model you can use"},
@@ -45,12 +51,24 @@ type Repl struct {
 	chat       *ChatAgent
 	editor     *LineEditor
 	lastPrompt string
+	minimal    bool
+	promptCfg  PromptConfig
+	// git is the prompt's branch segment, read only when something may have changed it.
+	git   gitInfo
+	inGit bool
+	// Session totals; costKnown goes false once a turn's model had no price.
+	sessionIn, sessionOut, cacheRead, cacheWrite int
+	sessionCostUSD, lastTurnCostUSD              float64
+	costKnown                                    bool
+	replied                                      bool
+	lastLatency                                  time.Duration
 	// windowLookups: providers whose /models was already asked for context window sizes this session.
 	windowLookups map[string]bool
 }
 
-func newRepl(yolo bool) *Repl {
-	r := &Repl{cfg: loadConfig(), yolo: yolo, editor: &LineEditor{cmds: slashCommands}}
+func newRepl(yolo, minimal bool) *Repl {
+	r := &Repl{cfg: loadConfig(), yolo: yolo, editor: &LineEditor{cmds: slashCommands}, costKnown: true, promptCfg: loadPromptConfig()}
+	r.minimal = minimal || r.promptCfg.Minimal
 	p, ok := findProvider(r.cfg.Provider)
 	if !ok {
 		p = pClaude
@@ -58,6 +76,7 @@ func newRepl(yolo bool) *Repl {
 	r.provider = p
 	r.model = r.modelFor(p)
 	r.tools = newToolRunner(yolo, askLineInterruptible)
+	r.tools.afterShell = r.refreshGit
 	r.claude = &ClaudeSession{Model: r.model, PermissionMode: "acceptEdits"}
 	if yolo {
 		r.claude.PermissionMode = "bypassPermissions"
@@ -102,14 +121,10 @@ func (r *Repl) run() {
 	if !r.requireLogin() {
 		return
 	}
+	r.refreshGit()
 	for {
 		out("\n")
-		prompt := c("✻ "+r.provider.ID, "1;38;5;173") + c(" · "+r.model+" · "+r.projectLabel(), "90") + r.contextLabel()
-		if r.yolo {
-			prompt += c(" · yolo", "31")
-		}
-		prompt += c(" ❯ ", "1;38;5;173")
-		line, ok := r.editor.read(prompt)
+		line, ok := r.editor.read(r.promptLine())
 		if !ok {
 			return
 		}
@@ -124,6 +139,9 @@ func (r *Repl) run() {
 			continue
 		}
 		r.lastPrompt = input
+		if fact, ok := memoryFactFromMessage(input); ok {
+			rememberFact(fact) // and the message still goes to the model
+		}
 		r.send(input)
 	}
 }
@@ -131,8 +149,12 @@ func (r *Repl) run() {
 func (r *Repl) send(prompt string) {
 	ctx, stop := interruptibleContext()
 	defer stop()
+	began := time.Now()
 	if r.provider.ID == "claude" {
 		r.claude.send(ctx, prompt)
+		if r.claude.Replied {
+			r.recordTurn(r.claude.Turn, r.claude.TurnCost, r.claude.TurnCostOK, time.Since(began))
+		}
 		if r.claude.LastRefused {
 			// Usually a false positive triggered by something earlier in the conversation.
 			println2(c("  Claude's safety check stopped this reply. If it was a normal request:", "33"))
@@ -141,33 +163,13 @@ func (r *Repl) send(prompt string) {
 		}
 	} else if r.chat != nil {
 		r.chat.send(ctx, prompt)
+		if r.chat.Replied {
+			cost, priced := turnCost(r.provider, r.model, r.chat.Turn)
+			r.recordTurn(r.chat.Turn, cost, priced, time.Since(began))
+		}
 		r.learnContextWindow()
 	}
-}
-
-// contextLabel: "ctx NN%" from the last reply's own usage numbers; tokens only when the window size is unknown.
-func (r *Repl) contextLabel() string {
-	used, window := 0, 0
-	if r.provider.ID == "claude" {
-		used, window = r.claude.ContextTokens, r.claude.ContextWindow
-	} else if r.chat != nil {
-		used, window = r.chat.ContextTokens, contextWindow(r.provider, r.model)
-	}
-	if used <= 0 {
-		return ""
-	}
-	if window <= 0 {
-		if used >= 1000 {
-			return c(fmt.Sprintf(" · ctx %dk", used/1000), "90")
-		}
-		return c(fmt.Sprintf(" · ctx %d", used), "90")
-	}
-	pct := used * 100 / window
-	color := "90"
-	if pct > 80 {
-		color = "31"
-	}
-	return c(fmt.Sprintf(" · ctx %d%%", pct), color)
+	r.refreshGit()
 }
 
 // learnContextWindow: window sizes come from /models (context_length); fetched once per provider, off the prompt's path.
@@ -301,11 +303,21 @@ func (r *Repl) command(input string) bool {
 	case "/init":
 		r.initAgents(arg)
 	case "/agents":
-		if t, ok := projectInstructions(); ok {
-			println2(t)
-		} else {
-			println2(c("  no AGENTS.md here — /init writes one", "90"))
+		r.editFile(filepath.Join(cwd(), agentsFileName), agentsScaffold(cwd()))
+	case "/claude":
+		r.editFile(filepath.Join(cwd(), "CLAUDE.md"), "# CLAUDE.md\n\n")
+	case "/memory":
+		r.memoryCommand(arg)
+	case "/remember":
+		if arg == "" {
+			println2(c("  usage: /remember <fact>", "33"))
+			break
 		}
+		rememberFact(arg)
+	case "/reveal":
+		revealPath(arg)
+	case "/stats":
+		r.printStats()
 	case "/system":
 		r.systemPrompt(arg)
 	case "/intro":
@@ -339,6 +351,7 @@ func (r *Repl) changeDirectory(raw string) {
 		return
 	}
 	r.rebuild(false)
+	r.refreshGit()
 	agents := "no AGENTS.md — /init"
 	if _, ok := projectInstructions(); ok {
 		agents = "AGENTS.md loaded"
@@ -545,9 +558,7 @@ func (r *Repl) systemPrompt(arg string) {
 		if _, err := os.Stat(path); err != nil {
 			os.WriteFile(path, nil, 0o600)
 		}
-		cmd := editorCommand(path)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		if err := runIgnoringInterrupt(cmd); err != nil {
+		if err := runEditor(path); err != nil {
 			println2(c("  ✗ editor failed: "+err.Error()+" — set EDITOR to a command that blocks until you close the file (e.g. \"code --wait\")", "31"))
 			return
 		}
