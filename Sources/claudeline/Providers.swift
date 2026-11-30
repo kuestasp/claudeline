@@ -61,10 +61,13 @@ struct CustomProviderConfig: Codable {
     var title: String
     var baseURL: String
     var models: [String]
+    /// Last model list read from the endpoint's /models, still offered when it can't be reached.
+    var detected: [String]?
 
     var provider: Provider {
-        Provider(rawValue: id, title: title, defaultBaseURL: URL(string: baseURL), keyURL: "",
-                 defaultModel: models.first ?? "", pinnedModels: models, isCustom: true)
+        let cached = (detected ?? []).filter { !models.contains($0) }
+        return Provider(rawValue: id, title: title, defaultBaseURL: URL(string: baseURL), keyURL: "",
+                        defaultModel: models.first ?? detected?.first ?? "", pinnedModels: models + cached, isCustom: true)
     }
 }
 
@@ -104,10 +107,19 @@ enum CustomProviders {
         guard let base = normalizeBaseURL(baseURL) else { throw ProviderError(description: "not a valid URL: \(baseURL)") }
         guard Keychain.save(key, for: id) else { throw ProviderError(description: "could not save the key to the Keychain") }
         var list = load().filter { $0.id != id }
-        let entry = CustomProviderConfig(id: id, title: rawID, baseURL: base, models: models)
+        var seen = Set<String>()
+        let entry = CustomProviderConfig(id: id, title: rawID, baseURL: base, models: models.filter { seen.insert($0).inserted })
         list.append(entry)
         try save(list)
         return entry
+    }
+
+    /// Stores the model list an endpoint returned, so it's still offered when the endpoint is down.
+    static func remember(detected ids: [String], for id: String) {
+        var list = load()
+        guard let i = list.firstIndex(where: { $0.id == id }), list[i].detected != ids.sorted() else { return }
+        list[i].detected = ids.sorted()
+        try? save(list)
     }
 
     static func remove(id: String) throws -> Bool {
@@ -248,6 +260,7 @@ func listModels(_ p: Provider) async throws -> [String] {
     var ids: [String] = []
     do {
         ids = try await fetchModelIDs(base: base, key: key, title: p.title)
+        if p.isCustom { CustomProviders.remember(detected: ids, for: p.rawValue) }
     } catch {
         // Custom endpoints often don't implement /models; their pinned models still work.
         guard !p.pinnedModels.isEmpty else { throw error }

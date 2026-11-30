@@ -100,14 +100,35 @@ type CustomProviderConfig struct {
 	Title   string   `json:"title"`
 	BaseURL string   `json:"baseURL"`
 	Models  []string `json:"models"`
+	// Last model list read from the endpoint's /models, still offered when it can't be reached.
+	Detected []string `json:"detected,omitempty"`
 }
 
 func (c CustomProviderConfig) provider() Provider {
-	def := ""
-	if len(c.Models) > 0 {
-		def = c.Models[0]
+	pinned := append([]string{}, c.Models...)
+	for _, m := range c.Detected {
+		if !contains(pinned, m) {
+			pinned = append(pinned, m)
+		}
 	}
-	return Provider{ID: c.ID, Title: c.Title, BaseURL: c.BaseURL, DefaultModel: def, Pinned: c.Models, Custom: true}
+	def := ""
+	if len(pinned) > 0 {
+		def = pinned[0]
+	}
+	return Provider{ID: c.ID, Title: c.Title, BaseURL: c.BaseURL, DefaultModel: def, Pinned: pinned, Custom: true}
+}
+
+// rememberDetected stores the model list an endpoint returned so it's offered when the endpoint is down.
+func rememberDetected(id string, ids []string) {
+	list := loadCustomProviders()
+	sorted := append([]string{}, ids...)
+	sort.Strings(sorted)
+	for i := range list {
+		if list[i].ID == id && strings.Join(list[i].Detected, "\n") != strings.Join(sorted, "\n") {
+			list[i].Detected = sorted
+			saveCustomProviders(list)
+		}
+	}
 }
 
 func customProvidersPath() string { return filepath.Join(configDir(), "providers.json") }
@@ -165,7 +186,13 @@ func addCustomProvider(name, baseURL, key string, models []string) (CustomProvid
 			list = append(list, c)
 		}
 	}
-	entry := CustomProviderConfig{ID: id, Title: name, BaseURL: base, Models: models}
+	var unique []string
+	for _, m := range models {
+		if !contains(unique, m) {
+			unique = append(unique, m)
+		}
+	}
+	entry := CustomProviderConfig{ID: id, Title: name, BaseURL: base, Models: unique}
 	list = append(list, entry)
 	return entry, saveCustomProviders(list)
 }
@@ -251,8 +278,11 @@ func listModels(ctx context.Context, p Provider) ([]string, error) {
 		return nil, fmt.Errorf("%s not connected — /login %s", p.Title, p.ID)
 	}
 	ids, err := fetchModelIDs(ctx, p, key)
+	if err == nil && p.Custom {
+		rememberDetected(p.ID, ids)
+	}
 	if err != nil {
-		// Custom endpoints often lack /models; their saved models still work.
+		// Endpoint unreachable or without /models: saved and previously detected models still work.
 		if len(p.Pinned) == 0 {
 			return nil, err
 		}
