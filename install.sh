@@ -42,14 +42,42 @@ else
   [[ -f "$FONT_DIR/MesloLGSNerdFont-Regular.ttf" ]] && echo "  installed to ~/Library/Fonts"
 fi
 
-# Terminal.app: switch every profile to the font so icons render right away.
-if [[ "${TERM_PROGRAM:-}" == "Apple_Terminal" && -f "$FONT_DIR/MesloLGSNerdFont-Regular.ttf" ]]; then
-  if osascript -e 'tell application "Terminal"' -e 'repeat with s in settings sets' \
-               -e 'set font name of s to "MesloLGSNF-Regular"' -e 'end repeat' -e 'end tell' >/dev/null 2>&1; then
-    echo "  Terminal.app profiles now use MesloLGS Nerd Font"
+# fontconfig only matters for X11/Homebrew apps that read it; macOS apps see ~/Library/Fonts directly.
+if command -v fc-cache >/dev/null; then fc-cache -f "$FONT_DIR" >/dev/null 2>&1 || true; fi
+
+if [[ -f "$FONT_DIR/MesloLGSNerdFont-Regular.ttf" ]]; then
+  # Terminal.app: switch every profile to the font. Automation permission (TCC) can block this,
+  # so a refusal prints the manual step instead of failing the install.
+  if [[ "${TERM_PROGRAM:-}" == "Apple_Terminal" ]]; then
+    if osascript -e 'tell application "Terminal"' -e 'repeat with s in settings sets' \
+                 -e 'set font name of s to "MesloLGSNF-Regular"' -e 'end repeat' -e 'end tell' >/dev/null 2>&1; then
+      echo "  Terminal.app profiles now use MesloLGS Nerd Font"
+    else
+      echo "  Terminal.app: Settings → Profiles → Text → Font → Change… → MesloLGS Nerd Font"
+    fi
   fi
-elif [[ "${TERM_PROGRAM:-}" == "iTerm.app" ]]; then
-  echo "  iTerm2: Settings → Profiles → Text → Font → MesloLGS Nerd Font"
+  # iTerm2: set the font on every profile. Edits go through `defaults export/import` so cfprefsd
+  # doesn't overwrite them with its cached copy; a running iTerm2 still needs a restart to show it.
+  if defaults read com.googlecode.iterm2 >/dev/null 2>&1; then
+    PB=/usr/libexec/PlistBuddy
+    ITERM_TMP="$(mktemp -t claudeline-iterm).plist"
+    defaults export com.googlecode.iterm2 "$ITERM_TMP"
+    cp "$ITERM_TMP" "$HOME/Library/Preferences/com.googlecode.iterm2.claudeline-backup.plist"
+    n=0
+    while "$PB" -c "Print ':New Bookmarks:$n:Guid'" "$ITERM_TMP" >/dev/null 2>&1; do
+      size=$("$PB" -c "Print ':New Bookmarks:$n:Normal Font'" "$ITERM_TMP" 2>/dev/null | awk '{print $NF}' || true)
+      [[ "$size" == <-> ]] || size=13
+      "$PB" -c "Set ':New Bookmarks:$n:Normal Font' MesloLGSNF-Regular $size" "$ITERM_TMP" 2>/dev/null \
+        || "$PB" -c "Add ':New Bookmarks:$n:Normal Font' string MesloLGSNF-Regular $size" "$ITERM_TMP"
+      n=$((n + 1))
+    done
+    if (( n > 0 )) && defaults import com.googlecode.iterm2 "$ITERM_TMP"; then
+      echo "  iTerm2: $n profile(s) set to MesloLGS Nerd Font (restart iTerm2; backup: ~/Library/Preferences/com.googlecode.iterm2.claudeline-backup.plist)"
+    else
+      echo "  iTerm2: Settings → Profiles → Text → Font → MesloLGS Nerd Font"
+    fi
+    rm -f "$ITERM_TMP"
+  fi
 fi
 
 step "Hooking into $ZSHRC"
