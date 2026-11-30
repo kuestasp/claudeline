@@ -1,23 +1,37 @@
 import Foundation
 
-// Startup animation: the Claude starburst drops in, bounces with squash-and-stretch and a floor
-// shadow, spins up and zooms until it fills the screen, then the CLAUDELINE wordmark sweeps in
-// with an extruded 3D shadow and a moving highlight. Any key skips it.
+// Startup animation, about 4.5 s, any key skips it:
+//   1. warp: stars stream past while the 3D Claude starburst flies in from the distance, spinning
+//   2. burst: it flares with a shockwave and a spray of sparks, then floats up to its resting spot
+//   3. the CLAUDELINE letters drop in one by one and bounce; a highlight sweeps across them
+//   4. the tagline types itself out, then the frame dissolves into the app
 // Disabled with CLAUDELINE_NO_INTRO=1, and skipped when not on a terminal or the window is too small.
 
-private let wordmark: [String] = {
-    let letters: [Character: [String]] = [
-        "C": [" ██████╗", "██╔════╝", "██║     ", "██║     ", "╚██████╗", " ╚═════╝"],
-        "L": ["██╗     ", "██║     ", "██║     ", "██║     ", "███████╗", "╚══════╝"],
-        "A": [" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
-        "U": ["██╗   ██╗", "██║   ██║", "██║   ██║", "██║   ██║", "╚██████╔╝", " ╚═════╝ "],
-        "D": ["██████╗ ", "██╔══██╗", "██║  ██║", "██║  ██║", "██████╔╝", "╚═════╝ "],
-        "E": ["███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "███████╗", "╚══════╝"],
-        "I": ["██╗", "██║", "██║", "██║", "██║", "╚═╝"],
-        "N": ["███╗   ██╗", "████╗  ██║", "██╔██╗ ██║", "██║╚██╗██║", "██║ ╚████║", "╚═╝  ╚═══╝"],
-    ]
-    return (0..<6).map { row in "CLAUDELINE".map { letters[$0]![row] }.joined() }
-}()
+private let letterGlyphs: [Character: [String]] = [
+    "C": [" ██████╗", "██╔════╝", "██║     ", "██║     ", "╚██████╗", " ╚═════╝"],
+    "L": ["██╗     ", "██║     ", "██║     ", "██║     ", "███████╗", "╚══════╝"],
+    "A": [" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
+    "U": ["██╗   ██╗", "██║   ██║", "██║   ██║", "██║   ██║", "╚██████╔╝", " ╚═════╝ "],
+    "D": ["██████╗ ", "██╔══██╗", "██║  ██║", "██║  ██║", "██████╔╝", "╚═════╝ "],
+    "E": ["███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "███████╗", "╚══════╝"],
+    "I": ["██╗", "██║", "██║", "██║", "██║", "╚═╝"],
+    "N": ["███╗   ██╗", "████╗  ██║", "██╔██╗ ██║", "██║╚██╗██║", "██║ ╚████║", "╚═╝  ╚═══╝"],
+]
+
+/// One letter of the wordmark: its rows and the column where it starts.
+private struct Letter { let rows: [[Character]]; let x: Int }
+
+/// Big block letters when the window is wide enough, otherwise spaced lowercase on one row.
+private func wordmarkLetters(maxWidth: Int) -> (letters: [Letter], width: Int, height: Int) {
+    var letters: [Letter] = [], x = 0
+    for ch in "CLAUDELINE" {
+        let rows = letterGlyphs[ch]!.map(Array.init)
+        letters.append(Letter(rows: rows, x: x)); x += rows[0].count
+    }
+    if x <= maxWidth - 2 { return (letters, x, 6) }
+    letters = "claudeline".enumerated().map { Letter(rows: [[$0.element]], x: $0.offset * 2) }
+    return (letters, 19, 1)
+}
 
 private struct Cell { var ch: Character = " "; var color: Int = -1 }
 
@@ -30,13 +44,15 @@ private final class Canvas {
         guard x >= 0, y >= 0, x < w, y < h else { return }
         cells[y * w + x] = Cell(ch: ch, color: color)
     }
-    func render() -> String {
-        var out = "\u{1B}[H"
+    /// Draws the frame; `dissolve` (0…1) blanks a growing, scattered share of the cells.
+    func render(dissolve: Double = 0) -> String {
+        var out = "\u{1B}[?2026h\u{1B}[H"   // synchronized update: no tearing where supported
         out.reserveCapacity(w * h * 4)
         var current = -2
         for y in 0..<h {
             for x in 0..<w {
-                let cell = cells[y * w + x]
+                var cell = cells[y * w + x]
+                if dissolve > 0, noise(x * 7919 + y * 104_729, 3) < dissolve { cell = Cell() }
                 if cell.color != current {
                     out += cell.color < 0 ? "\u{1B}[0m" : "\u{1B}[38;5;\(cell.color)m"
                     current = cell.color
@@ -45,7 +61,7 @@ private final class Canvas {
             }
             if y < h - 1 { out += "\r\n" }
         }
-        return out + "\u{1B}[0m"
+        return out + "\u{1B}[0m\u{1B}[?2026l"
     }
 }
 
@@ -106,6 +122,76 @@ private func starburst(_ c: Canvas, cx: Double, cy: Double, radius: Double, spin
 }
 
 private func easeOutCubic(_ t: Double) -> Double { 1 - pow(1 - t, 3) }
+private func clamp01(_ t: Double) -> Double { max(0, min(1, t)) }
+
+private func easeOutBounce(_ t: Double) -> Double {
+    let n = 7.5625, d = 2.75
+    if t < 1 / d { return n * t * t }
+    if t < 2 / d { let u = t - 1.5 / d; return n * u * u + 0.75 }
+    if t < 2.5 / d { let u = t - 2.25 / d; return n * u * u + 0.9375 }
+    let u = t - 2.625 / d; return n * u * u + 0.984375
+}
+
+/// Deterministic pseudo-random number in [0, 1) for (index, salt): same picture every run, no state.
+private func noise(_ i: Int, _ salt: Int) -> Double {
+    var z = UInt64(bitPattern: Int64(i)) &* 0x9E37_79B9_7F4A_7C15 &+ UInt64(salt) &* 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+    z ^= z >> 31
+    return Double(z >> 11) / Double(1 << 53)
+}
+
+// Timeline, seconds.
+private let warpEnd = 1.3, burstEnd = 2.1, dropStart = 2.0, typeStart = 3.15, holdEnd = 4.4, fadeEnd = 4.7
+
+/// Stars flying toward the viewer; fast during the warp, a slow drift afterwards.
+private func drawStars(_ c: Canvas, t: Double) {
+    let count = c.w * c.h / 40
+    let calm = t > warpEnd + 0.4   // after the burst the stars fade into the background
+    let travel = t < warpEnd ? 1.9 * warpEnd * easeOutCubic(t / warpEnd) : 1.9 * warpEnd + 0.12 * (t - warpEnd)
+    let cx = Double(c.w) / 2, cy = Double(c.h) / 2
+    for i in 0..<count {
+        let sx = noise(i, 1) * 2 - 1, sy = noise(i, 2) * 2 - 1
+        let depth = travel + noise(i, 4)
+        let z = 1 - (depth - depth.rounded(.down)) * 0.97          // 1 far … 0.03 near
+        let x = cx + sx / z * cx * 0.5, y = cy + sy / z * cy * 0.5
+        let near = 1 - z
+        let (ch, color): (Character, Int) = near > 0.8 ? ("•", 255) : near > 0.55 ? ("∙", 250) : near > 0.3 ? ("·", 245) : ("·", 239)
+        c.set(Int(x), Int(y), ch, calm ? min(color, 239) : color)
+        // Streak behind fast stars during the warp.
+        if t < warpEnd + 0.2, near > 0.5 {
+            c.set(Int(cx + (x - cx) * 0.88), Int(cy + (y - cy) * 0.88), "·", 240)
+        }
+    }
+}
+
+/// Shockwave ring and spark spray from the burst at `warpEnd`.
+private func drawBurst(_ c: Canvas, t: Double, cx: Double, cy: Double) {
+    let tau = t - warpEnd
+    guard tau >= 0, tau < 1.6 else { return }
+    if tau < 0.6 {
+        let p = easeOutCubic(tau / 0.6)
+        let r = 6 + p * Double(max(c.w, c.h * 2)) * 0.55
+        let color = [231, 229, 223, 216, 180, 138, 239][min(6, Int(p * 7))]
+        let steps = Int(r * 6)
+        for s in 0..<steps {
+            let a = Double(s) / Double(steps) * 2 * .pi
+            c.set(Int(cx + cos(a) * r), Int(cy + sin(a) * r / 2), p < 0.5 ? "░" : "·", color)
+        }
+    }
+    let sparkColors = [94, 130, 173, 209, 215, 222, 229, 231]
+    for i in 0..<90 {
+        let life = 0.6 + noise(i, 11) * 0.9
+        guard tau < life else { continue }
+        let a = noise(i, 12) * 2 * .pi, speed = 14 + noise(i, 13) * 34
+        let drag = 2.2, k = (1 - exp(-drag * tau)) / drag
+        let x = cx + cos(a) * speed * k
+        let y = cy + sin(a) * speed * 0.5 * k + 7 * tau * tau        // gravity pulls sparks down
+        let left = 1 - tau / life
+        let ch: Character = left > 0.7 ? "✦" : left > 0.4 ? "•" : left > 0.2 ? "∙" : "·"
+        c.set(Int(x), Int(y), ch, sparkColors[min(7, Int(left * 8))])
+    }
+}
 
 func playIntro() {
     let env = ProcessInfo.processInfo.environment
@@ -114,64 +200,71 @@ func playIntro() {
     guard w >= 40, h >= 14 else { return }
     let canvas = Canvas(w: w, h: h)
     let fps = 30.0
-    let bounceEnd = 1.4, zoomEnd = 2.2, revealEnd = 3.2, holdEnd = 3.9
-    let floorY = Double(h) * 0.75
-    let small = 7.0
-    let cx = Double(w) / 2
+    let cx = Double(w) / 2, cy = Double(h) / 2
+    let mark = wordmarkLetters(maxWidth: w)
+    let left = (w - mark.width) / 2, top = (h - mark.height) / 2 + 1
+    let parked = top >= 7                    // room for the small logo above the letters
+    let bigRadius = min(9, Double(h) * 0.42)
+    let tagline = "coding agent · Claude · OpenAI · Gemini · OpenRouter · any API"
+    let footer = "v\(claudelineVersion) · any key to skip"
     let start = Date()
 
     while true {
         let t = Date().timeIntervalSince(start)
-        if t > holdEnd || term.keyPressed() { break }
+        if t > fadeEnd || term.keyPressed() { break }
         canvas.clear()
+        drawStars(canvas, t: t)
 
-        if t < bounceEnd {
-            // Drop + decaying bounces, squash on impact, shadow tightening as it lands.
-            let p = t / bounceEnd
-            let rest = floorY - small / 2
-            let height = (rest - small / 2) * exp(-2.6 * p) * abs(cos(p * 3.2 * .pi))
-            let cy = rest - height
-            let impact = max(0, 1 - height / (small * 0.6)) * 0.35 * exp(-1.5 * p)
-            let shadowW = small * (1.1 - 0.5 * min(1, height / max(1, rest)))
-            for x in Int(cx - shadowW)...Int(cx + shadowW) { canvas.set(x, Int(floorY) + 1, "▁", 238) }
-            // Wobbles around its vertical axis while bouncing, like a coin landing.
-            drawLogo(canvas, cx: cx, cy: cy, radius: small, spin: t * 1.5,
-                     squashX: 1 + impact, squashY: 1 - impact, yaw: sin(t * 4.5) * 0.9 * exp(-1.2 * p))
-        } else if t < zoomEnd {
-            // Spin up, rise to the centre and zoom past the edges of the screen.
-            let p = easeOutCubic((t - bounceEnd) / (zoomEnd - bounceEnd))
-            let target = Double(max(w, h * 2)) * 0.9
-            let from = floorY - small / 2
-            let cy = from + (Double(h) / 2 - from) * p
-            // Two full turns in 3D while it grows past the screen edges.
-            drawLogo(canvas, cx: cx, cy: cy, radius: small + (target - small) * p,
-                     spin: 2.1 + p * 4, tilt: 0.8 + 0.2 * cos(p * .pi * 2), yaw: p * 4 * .pi)
+        // The starburst: flies in spinning, flares, then settles above the wordmark.
+        if t < warpEnd {
+            let p = easeOutCubic(t / warpEnd)
+            let r = 0.5 + (bigRadius - 0.5) * p
+            if r >= 1 { drawLogo(canvas, cx: cx, cy: cy, radius: r, spin: t * 3, yaw: (1 - p) * 6 * .pi) }
         } else {
-            // Wordmark sweep: columns appear left to right while a highlight band travels across.
-            let p = min(1, (t - zoomEnd) / (revealEnd - zoomEnd))
-            let lines = w >= wordmark[0].count + 2 ? wordmark : ["c l a u d e l i n e"]
-            let width = lines.map(\.count).max()!
-            let left = (w - width) / 2, top = (h - lines.count) / 2 + 1
-            let shown = Int(Double(width) * easeOutCubic(p))
-            let shine = Double(width) * (p * 1.4 - 0.2)
-            for (row, line) in lines.enumerated() {
-                for (col, ch) in line.enumerated() where col <= shown && ch != " " {
-                    let face = ch == "█"
-                    let near = abs(Double(col) - shine) < 3
-                    let color = face ? (near ? 223 : (row < 3 ? 209 : 173)) : 94   // box-drawing = extruded side
-                    canvas.set(left + col, top + row, ch, color)
-                }
-            }
-            // Starburst parked above the wordmark when there's room.
-            if top >= 7 { drawLogo(canvas, cx: cx, cy: Double(top) - 4, radius: 5, spin: t * 2, yaw: sin(t * 2.2) * 0.7) }
-            if p >= 1 {
-                let tag = "coding agent · Claude · OpenAI · Gemini · OpenRouter"
-                let tx = max(0, (w - tag.count) / 2)
-                for (i, ch) in tag.enumerated() { canvas.set(tx + i, top + lines.count + 1, ch, 244) }
+            drawBurst(canvas, t: t, cx: cx, cy: cy)
+            let p = easeOutCubic(clamp01((t - warpEnd) / (burstEnd - warpEnd)))
+            let pulse = 1 + 0.18 * exp(-12 * (t - warpEnd)) // flare on the burst
+            let toY = parked ? Double(top) - 4 : cy, toR = parked ? 5.0 : 0
+            let r = (bigRadius + (toR - bigRadius) * p) * pulse
+            if r >= 1 {
+                drawLogo(canvas, cx: cx, cy: cy + (toY - cy) * p, radius: r, spin: t * 2,
+                         yaw: sin(t * 2.2) * 0.7 * p)
             }
         }
 
-        term.write(canvas.render())
+        // Letters drop in one by one with a bounce; the highlight sweeps once they've landed.
+        if t >= dropStart {
+            let shine = Double(mark.width) * (clamp01((t - typeStart + 0.05) / 0.6) * 1.4 - 0.2)
+            for (k, letter) in mark.letters.enumerated() {
+                let q = clamp01((t - dropStart - Double(k) * 0.07) / 0.5)
+                guard q > 0 else { continue }
+                let drop = Int((Double(top + mark.height + 2) * (1 - easeOutBounce(q))).rounded())
+                for (row, line) in letter.rows.enumerated() {
+                    for (col, ch) in line.enumerated() {
+                        let x = letter.x + col
+                        // Spaces inside a letter are drawn too, so stars don't show through it.
+                        guard ch != " " else { canvas.set(left + x, top + row - drop, " ", -1); continue }
+                        let face = ch == "█" || mark.height == 1
+                        let color = !face ? 94 : abs(Double(x) - shine) < 3 ? 223 : (row < 3 ? 209 : 173)
+                        canvas.set(left + x, top + row - drop, ch, color)
+                    }
+                }
+            }
+        }
+
+        // Tagline types itself out with a blinking cursor, then the version line.
+        if t >= typeStart {
+            let typed = min(tagline.count, Int((t - typeStart) * 75))
+            let ty = top + mark.height + 1, tx = max(0, (w - tagline.count) / 2)
+            for (i, ch) in tagline.prefix(typed).enumerated() { canvas.set(tx + i, ty, ch, 250) }
+            if typed < tagline.count || Int(t * 3) % 2 == 0 { canvas.set(tx + typed, ty, "▌", 209) }
+            if typed == tagline.count {
+                let fx = max(0, (w - footer.count) / 2)
+                for (i, ch) in footer.enumerated() { canvas.set(fx + i, ty + 2, ch, 240) }
+            }
+        }
+
+        term.write(canvas.render(dissolve: clamp01((t - holdEnd) / (fadeEnd - holdEnd))))
         let next = ((t * fps).rounded(.down) + 1) / fps
         let wait = next - Date().timeIntervalSince(start)
         if wait > 0 { usleep(useconds_t(wait * 1_000_000)) }
