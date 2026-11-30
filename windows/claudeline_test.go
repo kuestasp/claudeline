@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -473,8 +474,14 @@ func TestStatsRecordAndLines(t *testing.T) {
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("got\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
-	if st, err := os.Stat(statsPath()); err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("stats.json: %v %v", st, err)
+	st, err := os.Stat(statsPath())
+	if err != nil {
+		t.Fatalf("stats.json: %v", err)
+	}
+	// Windows has no POSIX permission bits (Go reports 0666 for any writable file); the file's
+	// privacy there comes from the per-user %APPDATA% ACL instead.
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Fatalf("stats.json mode %v, want 0600", st.Mode().Perm())
 	}
 }
 
