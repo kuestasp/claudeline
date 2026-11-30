@@ -376,3 +376,113 @@ func friendlyErr(err error) string {
 	}
 	return err.Error()
 }
+
+// MARK: connect — paste a key (and a URL if needed); provider and models are detected
+
+// detectBuiltin: which built-in provider a key or URL belongs to, if any.
+func detectBuiltin(key, rawURL string) (Provider, bool) {
+	if rawURL != "" {
+		if !strings.Contains(rawURL, "://") {
+			rawURL = "https://" + rawURL
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return Provider{}, false
+		}
+		host := strings.ToLower(u.Hostname())
+		switch {
+		case strings.HasSuffix(host, "openai.com"):
+			return pOpenAI, true
+		case strings.HasSuffix(host, "openrouter.ai"):
+			return pOpenRouter, true
+		case strings.HasSuffix(host, "generativelanguage.googleapis.com"):
+			return pGemini, true
+		}
+		return Provider{}, false
+	}
+	switch {
+	case strings.HasPrefix(key, "sk-or-"):
+		return pOpenRouter, true
+	case strings.HasPrefix(key, "AIza"):
+		return pGemini, true
+	}
+	return pOpenAI, true
+}
+
+// providerName: short name from an endpoint host, "api.example.cn" → "example".
+func providerName(host string) string {
+	skip := map[string]bool{"api": true, "www": true, "openai": true, "v1": true, "gateway": true, "llm": true}
+	if host == "localhost" || net.ParseIP(host) != nil {
+		return "local"
+	}
+	labels := strings.Split(strings.ToLower(host), ".")
+	core := labels
+	if len(labels) > 1 {
+		core = labels[:len(labels)-1]
+	}
+	for _, l := range core {
+		if !skip[l] && l != "" {
+			return idCleanRE.ReplaceAllString(l, "-")
+		}
+	}
+	if len(core) > 0 {
+		return idCleanRE.ReplaceAllString(core[len(core)-1], "-")
+	}
+	return "custom"
+}
+
+type connectResult struct {
+	provider Provider
+	models   []string
+}
+
+// connectAPI tests the key, then saves it. Built-in providers are recognised from the key or URL;
+// anything else becomes a custom provider named after its host. manualModels is used when the
+// endpoint has no /models list.
+func connectAPI(ctx context.Context, rawKey, rawURL string, manualModels []string) (connectResult, error) {
+	key := strings.TrimSpace(rawKey)
+	rawURL = strings.TrimSpace(rawURL)
+	if key == "" {
+		return connectResult{}, fmt.Errorf("no API key given")
+	}
+	if strings.HasPrefix(key, "sk-ant-") {
+		return connectResult{}, fmt.Errorf("that's an Anthropic API key — for Claude use your subscription: /login claude")
+	}
+	if b, ok := detectBuiltin(key, rawURL); ok {
+		if _, err := fetchModelIDs(ctx, b, key); err != nil {
+			return connectResult{}, err
+		}
+		if err := secretSave(b.ID, key); err != nil {
+			return connectResult{}, fmt.Errorf("could not save the key to %s: %v", secretStoreName, err)
+		}
+		models, err := listModels(ctx, b)
+		return connectResult{b, models}, err
+	}
+	withScheme := rawURL
+	if !strings.Contains(withScheme, "://") {
+		withScheme = "https://" + withScheme
+	}
+	base, ok := normalizeBaseURL(withScheme)
+	if !ok {
+		return connectResult{}, fmt.Errorf("not a valid URL: %s", rawURL)
+	}
+	u, _ := url.Parse(base)
+	name := providerName(u.Hostname())
+	probe := Provider{ID: name, Title: name, BaseURL: base}
+	ids, err := fetchModelIDs(ctx, probe, key)
+	if err != nil && len(manualModels) == 0 {
+		return connectResult{}, err
+	}
+	entry, err := addCustomProvider(name, base, key, manualModels)
+	if err != nil {
+		return connectResult{}, err
+	}
+	sort.Strings(ids)
+	models := append([]string{}, manualModels...)
+	for _, id := range ids {
+		if !contains(models, id) {
+			models = append(models, id)
+		}
+	}
+	return connectResult{entry.provider(), models}, nil
+}

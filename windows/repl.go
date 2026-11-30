@@ -21,7 +21,7 @@ var slashCommands = []SlashCommand{
 	{"/model", "[name]", "pick a model, or set one (openai:gpt-5 switches provider too)"},
 	{"/models", "[provider]", "print every model you can use"},
 	{"/provider", "[name]", "switch provider"},
-	{"/provider add", "[name url models…]", "add your own OpenAI-compatible API (stays on this PC)"},
+	{"/connect", "[url]", "add an API key — provider and models are detected for you"},
 	{"/provider remove", "<name>", "delete a provider you added, and its key"},
 	{"/login", "[provider]", "sign in: claude via browser, others with an API key"},
 	{"/logout", "<provider>", "sign out / remove a key"},
@@ -163,7 +163,7 @@ func (r *Repl) banner() {
 	if _, ok := projectInstructions(); ok {
 		agents = "AGENTS.md loaded"
 	}
-	println2(c("  type / for commands · "+agents, "90"))
+	println2(c("  type / for commands · /connect adds an API key · "+agents, "90"))
 }
 
 // requireLogin: nobody uses claudeline without signing in with their own account.
@@ -228,6 +228,8 @@ func (r *Repl) command(input string) bool {
 		}
 	case "/login":
 		r.login(arg)
+	case "/connect":
+		r.connect("", arg)
 	case "/logout":
 		r.logout(arg)
 	case "/provider", "/providers":
@@ -535,22 +537,7 @@ func (r *Repl) login(arg string) bool {
 		println2("  Create a key at " + c(target.KeyURL, "4;36") + " (opening it now)")
 		openURL(target.KeyURL)
 	}
-	key := askSecret("  paste " + target.Title + " API key (Esc cancels): ")
-	if key == "" {
-		println2(c("  cancelled", "90"))
-		return true
-	}
-	if err := secretSave(target.ID, key); err != nil {
-		println2(c("  ✗ could not save to "+secretStoreName+": "+err.Error(), "31"))
-		return true
-	}
-	models, err := listModels(context.Background(), target)
-	if err != nil {
-		secretDelete(target.ID)
-		println2(c("  ✗ key rejected: "+err.Error(), "31"))
-		return true
-	}
-	println2(c(fmt.Sprintf("  ● connected %s — %d models available", target.Title, len(models)), "32"))
+	r.connect(target.BaseURL, "")
 	return true
 }
 
@@ -571,7 +558,11 @@ func (r *Repl) logout(arg string) {
 func (r *Repl) switchProvider(arg string) {
 	parts := strings.Fields(arg)
 	if len(parts) > 0 && parts[0] == "add" {
-		r.addCustomProvider(parts[1:])
+		url := ""
+		if len(parts) > 1 {
+			url = parts[1]
+		}
+		r.connect("", url)
 		return
 	}
 	if len(parts) > 0 && (parts[0] == "remove" || parts[0] == "rm") {
@@ -621,50 +612,63 @@ func (r *Repl) switchProvider(arg string) {
 	println2(c("  switched to "+target.Title+" · "+r.model, "90"))
 }
 
-func (r *Repl) addCustomProvider(args []string) {
-	get := func(i int, q string) string {
-		if i < len(args) {
-			return args[i]
-		}
-		return askLine(c("  "+q+" ", "1"))
-	}
-	name := get(0, "name (e.g. myproxy):")
-	url := get(1, "API URL (…/v1 or …/v1/chat/completions):")
-	var models []string
-	if len(args) > 2 {
-		models = args[2:]
-	} else {
-		for _, m := range strings.Split(askLine(c("  model ids, comma-separated (blank = use the endpoint's /models list): ", "1")), ",") {
-			if m = strings.TrimSpace(m); m != "" {
-				models = append(models, m)
-			}
-		}
-	}
-	if name == "" || url == "" {
-		println2(c("  cancelled", "90"))
-		return
+// connect: paste an API key (plus the endpoint URL for anything that isn't OpenAI, Gemini or
+// OpenRouter). The key is tested, the models are detected, and you pick one.
+func (r *Repl) connect(presetURL, argURL string) bool {
+	if presetURL == "" {
+		println2(c("  Paste an API key. OpenAI, Gemini and OpenRouter keys are recognised automatically;", "90"))
+		println2(c("  for any other OpenAI-compatible API, give its URL too. Models are detected for you.", "90"))
 	}
 	key := askSecret("  API key (hidden): ")
 	if key == "" {
 		println2(c("  cancelled", "90"))
-		return
+		return false
 	}
-	entry, err := addCustomProvider(name, url, key, models)
+	u := presetURL
+	if u == "" {
+		u = argURL
+	}
+	if u == "" {
+		if b, _ := detectBuiltin(key, ""); b.ID == "openai" {
+			// "sk-…" keys are used by OpenAI and by many other services.
+			u = askLine(c("  Endpoint URL (Enter = OpenAI, or paste e.g. https://api.example.com/v1): ", "1"))
+		}
+	}
+	println2(c("  checking the key and loading models…", "90"))
+	res, err := connectAPI(context.Background(), key, u, nil)
 	if err != nil {
 		println2(c("  ✗ "+err.Error(), "31"))
-		return
-	}
-	println2(c("  ✓ added "+entry.ID+" → "+entry.BaseURL+" (only on this PC; key in "+secretStoreName+")", "32"))
-	if list, err := listModels(context.Background(), entry.provider()); err == nil {
-		shown := list
-		more := ""
-		if len(shown) > 8 {
-			shown, more = shown[:8], ", …"
+		if _, builtin := detectBuiltin(key, u); u == "" || builtin {
+			return false
 		}
-		println2(c(fmt.Sprintf("  %d models: %s%s", len(list), strings.Join(shown, ", "), more), "90"))
-	} else {
-		println2(c("  couldn't list models yet: "+err.Error(), "33"))
+		var manual []string
+		for _, m := range strings.Split(askLine(c("  This endpoint has no model list. Type model ids, comma-separated (Enter cancels): ", "1")), ",") {
+			if m = strings.TrimSpace(m); m != "" {
+				manual = append(manual, m)
+			}
+		}
+		if len(manual) == 0 {
+			println2(c("  cancelled", "90"))
+			return false
+		}
+		if res, err = connectAPI(context.Background(), key, u, manual); err != nil {
+			println2(c("  ✗ "+err.Error(), "31"))
+			return false
+		}
 	}
+	println2(c(fmt.Sprintf("  ✓ connected %s — %d models · key in %s, only on this PC", res.provider.Title, len(res.models), secretStoreName), "32"))
+	if len(res.models) == 0 {
+		return true
+	}
+	rows := make([]string, len(res.models))
+	for i, m := range res.models {
+		rows[i] = padRight(m, 34) + c(displayModelName(m), "90")
+	}
+	pick := max(0, pickList("Pick a model for "+res.provider.Title, rows, res.models, 0))
+	r.provider, r.model = res.provider, res.models[pick]
+	r.rebuild(false)
+	println2(c("  using "+r.provider.ID+" · "+r.model+" — /model switches any time", "90"))
+	return true
 }
 
 func (r *Repl) chooseModel(arg string) {

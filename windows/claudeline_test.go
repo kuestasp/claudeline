@@ -133,3 +133,53 @@ func TestCostWindow(t *testing.T) {
 }
 
 func timeNowMinusHour() time.Time { return time.Now().Add(-time.Hour) }
+
+func TestDetectProviderFromKeyAndURL(t *testing.T) {
+	cases := []struct{ key, url, want string }{
+		{"sk-or-v1-abc", "", "openrouter"},
+		{"AIzaSyABC", "", "gemini"},
+		{"sk-proj-abc", "", "openai"},
+		{"anything", "https://api.openai.com/v1", "openai"},
+		{"anything", "openrouter.ai/api/v1", "openrouter"},
+	}
+	for _, tc := range cases {
+		p, ok := detectBuiltin(tc.key, tc.url)
+		if !ok || p.ID != tc.want {
+			t.Errorf("detectBuiltin(%q, %q) = %q", tc.key, tc.url, p.ID)
+		}
+	}
+	if _, ok := detectBuiltin("sk-x", "https://api.example.cn/v1"); ok {
+		t.Error("custom URL detected as built-in")
+	}
+	if got := providerName("api.example.cn"); got != "example" {
+		t.Errorf("providerName = %q", got)
+	}
+}
+
+// Paste key + URL for an unknown OpenAI-compatible API: models come from its /models list.
+func TestConnectCustomEndpointDetectsModels(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer good-key" {
+			w.WriteHeader(401)
+			fmt.Fprint(w, `{"error":{"message":"bad key"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"id":"glm-5.3"},{"id":"kimi-test"}]}`)
+	}))
+	defer srv.Close()
+	if _, err := connectAPI(context.Background(), "wrong", srv.URL+"/v1/chat/completions", nil); err == nil || !strings.Contains(err.Error(), "bad key") {
+		t.Fatalf("bad key should fail with the API's message, got %v", err)
+	}
+	res, err := connectAPI(context.Background(), "good-key", srv.URL+"/v1/chat/completions", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.provider.Custom || strings.Join(res.models, ",") != "glm-5.3,kimi-test" {
+		t.Fatalf("got %+v", res)
+	}
+	if k, ok := secretLoad(res.provider.ID); !ok || k != "good-key" {
+		t.Fatal("key not stored")
+	}
+}

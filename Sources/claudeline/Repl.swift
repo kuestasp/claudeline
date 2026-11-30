@@ -55,8 +55,8 @@ let slashCommands: [SlashCommand] = [
     .init(name: "/system", args: "[edit|off]", help: "your own system prompt (SYSTEM.md), used with every model"),
     .init(name: "/model", args: "[name]", help: "pick a model, or set one (openai:gpt-5 switches provider too)"),
     .init(name: "/models", args: "[provider]", help: "print every model you can use"),
+    .init(name: "/connect", args: "[url]", help: "add an API key — provider and models are detected for you"),
     .init(name: "/provider", args: "[name]", help: "switch provider"),
-    .init(name: "/provider add", args: "[name url models…]", help: "add your own OpenAI-compatible API (stays on this Mac)"),
     .init(name: "/provider remove", args: "<name>", help: "delete a provider you added, and its key"),
     .init(name: "/login", args: "[provider]", help: "sign in: claude via browser, others with an API key"),
     .init(name: "/logout", args: "<provider>", help: "sign out / remove a key"),
@@ -175,7 +175,7 @@ final class Repl {
             (isConnected(p) ? c("●", "32") : c("○", "90")) + " " + p.rawValue
         }.joined(separator: "   ")
         print("  " + status)
-        print(c("  type / for commands · \(projectInstructions() != nil ? "AGENTS.md loaded" : "no AGENTS.md — /init")", "90"))
+        print(c("  type / for commands · /connect adds an API key · \(projectInstructions() != nil ? "AGENTS.md loaded" : "no AGENTS.md — /init")", "90"))
     }
 
     /// Nobody uses claudeline without signing in with their own account.
@@ -225,6 +225,7 @@ final class Repl {
             claude.permissionMode = yolo ? "bypassPermissions" : "acceptEdits"
             print(yolo ? c("  yolo on: tools run without asking", "31") : c("  yolo off: writes and commands ask first", "32"))
         case "/login": await login(arg)
+        case "/connect": await connect(args: arg.isEmpty ? [] : [arg])
         case "/logout": logout(arg)
         case "/provider", "/providers": await switchProvider(arg)
         case "/model": await chooseModel(arg)
@@ -422,17 +423,7 @@ final class Repl {
             print("  Create a key at " + c(target.keyURL, "4;36") + " (opening it now)")
             _ = runInteractive("/usr/bin/open", [target.keyURL])
         }
-        guard let key = readSecret("  paste \(target.title) API key: "), !key.isEmpty else {
-            print(c("  cancelled", "90")); return true
-        }
-        guard Keychain.save(key, for: target.rawValue) else { print(c("  ✗ could not save to Keychain", "31")); return true }
-        do {
-            let models = try await listModels(target)
-            print(c("  ● connected \(target.title) — \(models.count) models available", "32"))
-        } catch {
-            Keychain.delete(target.rawValue)
-            print(c("  ✗ key rejected: \(error)", "31"))
-        }
+        await connect(presetURL: target.baseURL?.absoluteString)
         return true
     }
 
@@ -444,7 +435,7 @@ final class Repl {
 
     private func switchProvider(_ arg: String) async {
         let parts = arg.split(separator: " ").map(String.init)
-        if parts.first == "add" { await addCustomProvider(Array(parts.dropFirst())); return }
+        if parts.first == "add" { await connect(args: Array(parts.dropFirst().prefix(1))); return }
         if parts.first == "remove" || parts.first == "rm" {
             guard parts.count == 2 else { print(c("  usage: /provider remove <name>", "33")); return }
             do {
@@ -475,35 +466,50 @@ final class Repl {
         print(c("  switched to \(target.title) · \(model)", "90"))
     }
 
-    /// `/provider add [name] [url] [model …]`: any OpenAI-compatible endpoint, stored only on this Mac.
-    private func addCustomProvider(_ args: [String]) async {
+    /// `/connect [url]`: paste an API key (plus the endpoint URL for anything that isn't OpenAI,
+    /// Gemini or OpenRouter). The key is tested, models are detected, and you pick one.
+    @discardableResult
+    private func connect(presetURL: String? = nil, args: [String] = []) async -> Bool {
         func ask(_ q: String) -> String {
             print(c("  \(q) ", "1"), terminator: ""); fflush(stdout)
             return readLine()?.trimmingCharacters(in: .whitespaces) ?? ""
         }
-        let name = args.count > 0 ? args[0] : ask("name (e.g. myproxy):")
-        let url = args.count > 1 ? args[1] : ask("API URL (…/v1 or …/v1/chat/completions):")
-        var models = Array(args.dropFirst(2))
-        if models.isEmpty {
-            models = ask("model ids, comma-separated (blank = use the endpoint's /models list):")
-                .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if presetURL == nil {
+            print(c("  Paste an API key. OpenAI, Gemini and OpenRouter keys are recognised automatically;", "90"))
+            print(c("  for any other OpenAI-compatible API, give its URL too. Models are detected for you.", "90"))
         }
-        guard !name.isEmpty, !url.isEmpty, let key = readSecret("  API key (hidden): "), !key.isEmpty else {
-            print(c("  cancelled", "90")); return
+        guard let key = readSecret("  API key (hidden): "), !key.isEmpty else { print(c("  cancelled", "90")); return false }
+
+        var url = presetURL ?? args.first
+        if url == nil, detectBuiltin(key: key, url: nil) == .openai {
+            // "sk-…" keys are used by OpenAI and by many other services.
+            let answer = ask("Endpoint URL (Enter = OpenAI, or paste e.g. https://api.example.com/v1):")
+            if !answer.isEmpty { url = answer }
         }
+        print(c("  checking the key and loading models…", "90"))
+        var result: ConnectResult
         do {
-            let entry = try CustomProviders.add(id: name, baseURL: url, key: key, models: models)
-            let p = entry.provider
-            print(c("  ✓ added \(p.rawValue) → \(entry.baseURL) (only on this Mac; key in Keychain)", "32"))
-            do {
-                let list = try await listModels(p)
-                print(c("  \(list.count) models: \(list.prefix(8).joined(separator: ", "))\(list.count > 8 ? ", …" : "")", "90"))
-            } catch {
-                print(c("  couldn't list models yet: \(error)", "33"))
-            }
+            result = try await connectAPI(key: key, url: url)
         } catch {
-            print(c("  ✗ \(error)", "31"))
+            print(c("  ✗ \(friendlyError(error))", "31"))
+            guard let url, detectBuiltin(key: key, url: url) == nil else { return false }
+            let manual = ask("This endpoint has no model list. Type model ids, comma-separated (Enter cancels):")
+                .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            guard !manual.isEmpty else { print(c("  cancelled", "90")); return false }
+            do { result = try await connectAPI(key: key, url: url, manualModels: manual) } catch {
+                print(c("  ✗ \(friendlyError(error))", "31")); return false
+            }
         }
+        let p = result.provider
+        print(c("  ✓ connected \(p.title) — \(result.models.count) models · key in Keychain, only on this Mac", "32"))
+        guard !result.models.isEmpty else { return true }
+        let rows = result.models.map { padRight($0, 34) + c(displayModelName($0), "90") }
+        let pick = pickList(title: "Pick a model for \(p.title)", rows: rows, search: result.models) ?? 0
+        provider = p
+        model = result.models[pick]
+        rebuild()
+        print(c("  using \(p.rawValue) · \(model) — /model switches any time", "90"))
+        return true
     }
 
     private func chooseModel(_ arg: String) async {

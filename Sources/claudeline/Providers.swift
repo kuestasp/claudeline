@@ -243,30 +243,14 @@ func listModels(_ p: Provider) async throws -> [String] {
         let aliases = ["opus", "sonnet", "haiku", "opusplan"]
         return aliases + seenClaudeModels().filter { !aliases.contains($0) }
     }
-    guard let key = apiKey(for: p) else { throw ProviderError(description: "\(p.title) not connected — /login \(p.rawValue)") }
+    guard let key = apiKey(for: p) else { throw ProviderError(description: "\(p.title) not connected — /connect") }
     guard let base = p.baseURL else { throw ProviderError(description: "\(p.title) has no API URL") }
-    var req = URLRequest(url: base.appendingPathComponent("models"))
-    req.timeoutInterval = 15
-    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-
     var ids: [String] = []
     do {
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200 else {
-            throw ProviderError(description: "\(p.title) /models returned HTTP \(code): \(apiErrorMessage(String(decoding: data, as: UTF8.self)))")
-        }
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = obj["data"] as? [[String: Any]] else {
-            throw ProviderError(description: "\(p.title) /models returned an unexpected response")
-        }
-        ids = list.compactMap { $0["id"] as? String }
+        ids = try await fetchModelIDs(base: base, key: key, title: p.title)
     } catch {
         // Custom endpoints often don't implement /models; their pinned models still work.
-        guard !p.pinnedModels.isEmpty else {
-            if let e = error as? ProviderError { throw e }
-            throw ProviderError(description: "\(p.title): \(friendlyError(error))")
-        }
+        guard !p.pinnedModels.isEmpty else { throw error }
     }
     if p == .gemini { ids = ids.map { $0.replacingOccurrences(of: "models/", with: "") } }
     if p == .openai {
@@ -277,4 +261,85 @@ func listModels(_ p: Provider) async throws -> [String] {
     }
     let fetched = ids.sorted()
     return p.pinnedModels + fetched.filter { !p.pinnedModels.contains($0) }
+}
+
+/// GET <base>/models with a bearer key. Works before anything is saved, so /connect can test a key.
+func fetchModelIDs(base: URL, key: String, title: String) async throws -> [String] {
+    var req = URLRequest(url: base.appendingPathComponent("models"))
+    req.timeoutInterval = 15
+    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    let data: Data, resp: URLResponse
+    do { (data, resp) = try await URLSession.shared.data(for: req) } catch {
+        throw ProviderError(description: "\(title): \(friendlyError(error))")
+    }
+    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+    guard code == 200 else {
+        throw ProviderError(description: "\(title) /models returned HTTP \(code): \(apiErrorMessage(String(decoding: data, as: UTF8.self)))")
+    }
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let list = obj["data"] as? [[String: Any]] else {
+        throw ProviderError(description: "\(title) /models returned an unexpected response")
+    }
+    return list.compactMap { $0["id"] as? String }
+}
+
+// MARK: - Connect: paste a key (and a URL if needed); provider and models are detected
+
+/// Which built-in provider a key or URL belongs to, if any.
+func detectBuiltin(key: String, url: String?) -> Provider? {
+    if let url, !url.isEmpty {
+        let host = URL(string: url.hasPrefix("http") ? url : "https://" + url)?.host ?? ""
+        if host.hasSuffix("openai.com") { return .openai }
+        if host.hasSuffix("openrouter.ai") { return .openrouter }
+        if host.hasSuffix("generativelanguage.googleapis.com") { return .gemini }
+        return nil
+    }
+    if key.hasPrefix("sk-or-") { return .openrouter }
+    if key.hasPrefix("AIza") { return .gemini }
+    return .openai
+}
+
+/// Short provider name from an endpoint host: "api.example.cn" → "example".
+func providerName(fromHost host: String) -> String {
+    let skip: Set<String> = ["api", "www", "openai", "v1", "gateway", "llm"]
+    if host == "localhost" || host.allSatisfy({ $0.isNumber || $0 == "." || $0 == ":" }) { return "local" }
+    let labels = host.lowercased().split(separator: ".").map(String.init)
+    let core = labels.count > 1 ? Array(labels.dropLast()) : labels
+    return core.first { !skip.contains($0) } ?? core.last ?? "custom"
+}
+
+struct ConnectResult { let provider: Provider; let models: [String] }
+
+/// Tests the key, then saves it. Built-in providers are recognised from the key or URL; anything
+/// else becomes a custom provider named after its host. `manualModels` is used when the endpoint
+/// has no /models list.
+func connectAPI(key rawKey: String, url rawURL: String?, manualModels: [String] = []) async throws -> ConnectResult {
+    let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !key.isEmpty else { throw ProviderError(description: "no API key given") }
+    if key.hasPrefix("sk-ant-") {
+        throw ProviderError(description: "that's an Anthropic API key — for Claude use your subscription: /login claude")
+    }
+    let url = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    if let builtin = detectBuiltin(key: key, url: url) {
+        let ids = try await fetchModelIDs(base: builtin.baseURL!, key: key, title: builtin.title)
+        guard Keychain.save(key, for: builtin.rawValue) else { throw ProviderError(description: "could not save the key to the Keychain") }
+        // listModels applies per-provider filtering (e.g. drops OpenAI's non-chat models).
+        return ConnectResult(provider: builtin, models: (try? await listModels(builtin)) ?? ids)
+    }
+
+    guard let url, let base = CustomProviders.normalizeBaseURL(url.hasPrefix("http") ? url : "https://" + url),
+          let baseURL = URL(string: base), let host = baseURL.host else {
+        throw ProviderError(description: "not a valid URL: \(rawURL ?? "")")
+    }
+    let name = providerName(fromHost: host)
+    var ids: [String] = []
+    do {
+        ids = try await fetchModelIDs(base: baseURL, key: key, title: name)
+    } catch {
+        // No model list: still usable when the user names the models.
+        guard !manualModels.isEmpty else { throw error }
+    }
+    let entry = try CustomProviders.add(id: name, baseURL: base, key: key, models: manualModels)
+    return ConnectResult(provider: entry.provider, models: manualModels + ids.sorted().filter { !manualModels.contains($0) })
 }

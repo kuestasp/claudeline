@@ -88,20 +88,39 @@ func (cv *canvas) render() string {
 }
 
 var (
-	ramp    = []rune("░▒▒▓▓██")
-	oranges = []int{94, 130, 166, 172, 173, 208, 209, 215, 216}
+	ramp      = []rune("░▒▒▓▓██")
+	oranges   = []int{94, 130, 166, 172, 173, 208, 209, 215, 216}
+	sideTones = []int{52, 52, 88, 94, 130}
 )
 
-// drawLogo draws the starburst; rows count double so it stays round.
-func drawLogo(cv *canvas, cx, cy, radius, spin, squashX, squashY, tilt float64) {
+// drawLogo draws the Claude starburst as a 3D token: yaw turns it around the vertical axis (it
+// narrows edge-on and darkens from behind), and a darker copy offset down-right gives it
+// thickness. Rows count double so the shape stays round.
+func drawLogo(cv *canvas, cx, cy, radius, spin, squashX, squashY, tilt, yaw float64) {
+	facing := math.Cos(yaw)
+	width := math.Max(0.08, math.Abs(facing))
+	thickness := math.Max(0.8, radius*0.11)
+	sideShift := thickness
+	if math.Abs(math.Sin(yaw)) > 0.15 {
+		sideShift = thickness * math.Sin(yaw)
+	}
+	starburst(cv, cx+sideShift, cy+thickness*0.45, radius, spin, squashX*width, squashY, tilt, true, 1)
+	dim := 0.78 + 0.22*facing
+	if facing < 0 {
+		dim = 0.6
+	}
+	starburst(cv, cx, cy, radius, spin, squashX*width, squashY, tilt, false, dim)
+}
+
+func starburst(cv *canvas, cx, cy, radius, spin, sx, sy, tilt float64, side bool, dim float64) {
 	const rays = 11.0
-	rx, ry := radius*squashX, radius*squashY*tilt/2
+	rx, ry := radius*sx, radius*sy*tilt/2
 	x0, x1 := max(0, int(cx-rx)-1), min(cv.w-1, int(cx+rx)+1)
 	y0, y1 := max(0, int(cy-ry)-1), min(cv.h-1, int(cy+ry)+1)
 	for y := y0; y <= y1; y++ {
 		for x := x0; x <= x1; x++ {
-			dx := (float64(x) - cx) / squashX
-			dy := (float64(y) - cy) * 2 / (squashY * tilt)
+			dx := (float64(x) - cx) / sx
+			dy := (float64(y) - cy) * 2 / (sy * tilt)
 			r := math.Sqrt(dx*dx+dy*dy) / radius
 			if r > 1 {
 				continue
@@ -113,12 +132,21 @@ func drawLogo(cv *canvas, cx, cy, radius, spin, squashX, squashY, tilt float64) 
 			if r >= 0.3 && angular >= halfWidth {
 				continue
 			}
+			if side {
+				s := math.Max(0, math.Min(0.999, 1-r*0.6))
+				ch := '▓'
+				if s > 0.5 {
+					ch = '█'
+				}
+				cv.set(x, y, ch, sideTones[int(s*float64(len(sideTones)))])
+				continue
+			}
 			light := 0.65 - 0.35*(dx+dy)/(radius*1.4)
 			ridge := 1.0
 			if r >= 0.3 {
 				ridge = 1 - angular/math.Max(halfWidth, 0.001)
 			}
-			bright := math.Max(0, math.Min(0.999, (1.05-r*0.55)*light*(0.55+0.45*ridge)))
+			bright := math.Max(0, math.Min(0.999, (1.05-r*0.55)*light*(0.55+0.45*ridge)*dim))
 			cv.set(x, y, ramp[int(bright*float64(len(ramp)))], oranges[int(bright*float64(len(oranges)))])
 		}
 	}
@@ -162,13 +190,13 @@ func playIntro() {
 			for x := int(cx - shadowW); x <= int(cx+shadowW); x++ {
 				cv.set(x, int(floorY)+1, '▁', 238)
 			}
-			drawLogo(cv, cx, cy, small, t*1.5, 1+impact, 1-impact, 1)
+			drawLogo(cv, cx, cy, small, t*1.5, 1+impact, 1-impact, 1, math.Sin(t*4.5)*0.9*math.Exp(-1.2*p))
 		case t < zoomEnd:
 			p := easeOutCubic((t - bounceEnd) / (zoomEnd - bounceEnd))
 			target := float64(max(w, h*2)) * 0.9
 			from := floorY - small/2
 			cy := from + (float64(h)/2-from)*p
-			drawLogo(cv, cx, cy, small+(target-small)*p, 2.1+p*4, 1, 1, 0.8+0.2*math.Cos(p*math.Pi*2))
+			drawLogo(cv, cx, cy, small+(target-small)*p, 2.1+p*4, 1, 1, 0.8+0.2*math.Cos(p*math.Pi*2), p*4*math.Pi)
 		default:
 			p := math.Min(1, (t-zoomEnd)/(revealEnd-zoomEnd))
 			lines := wordmark
@@ -202,7 +230,7 @@ func playIntro() {
 				}
 			}
 			if top >= 7 {
-				drawLogo(cv, cx, float64(top)-4, 5, t*2, 1, 1, 1)
+				drawLogo(cv, cx, float64(top)-4, 5, t*2, 1, 1, 1, math.Sin(t*2.2)*0.7)
 			}
 			if p >= 1 {
 				tag := "coding agent · Claude · OpenAI · Gemini · OpenRouter"

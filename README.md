@@ -53,8 +53,9 @@ Type `/` to see all commands. The main ones:
 
 | Command | What it does |
 |---|---|
+| `/connect` | paste an API key (and its URL for other APIs) — the provider and its models are detected |
 | `/model` | pick any model from any provider you're signed in to |
-| `/projects` | choose a folder in Finder (offers to create AGENTS.md) or reopen a saved one |
+| `/projects` | choose a folder in Finder / File Explorer (offers to create AGENTS.md) or reopen a saved one |
 | `/init` | write AGENTS.md for the current folder |
 | `/system edit` | your own system prompt, used with every model |
 | `/login`, `/logout` | manage accounts |
@@ -63,15 +64,14 @@ Type `/` to see all commands. The main ones:
 
 Other commands: `claudeline status` (account, plan limits, usage), `claudeline --help`.
 
-## Your own API endpoint
+## Adding API keys
 
-Any OpenAI-compatible API (a proxy, a self-hosted server, another vendor) can be added on your machine:
+Type `/connect` and paste a key:
 
-```sh
-claudeline provider add myproxy https://example.com/v1 model-a model-b
-```
+- **OpenAI**, **Gemini** (`AIza…`) and **OpenRouter** (`sk-or-…`) keys are recognised; just press Enter at the URL question for OpenAI.
+- **Any other OpenAI-compatible API** (a proxy, a self-hosted server, another vendor): paste its URL too — `https://host/v1` or the full `…/v1/chat/completions` both work.
 
-It asks for the API key (hidden) and stores it in your Keychain. The endpoint lives in `~/.config/claudeline/providers.json` on your Mac only. Inside claudeline use `/provider add`. The listed models are always offered, and anything the endpoint's `/models` returns is added. `claudeline provider remove myproxy` deletes it and its key.
+claudeline checks the key, reads the API's model list, and lets you pick a model. If an API has no model list, you can type the model names instead. Keys are stored only on your computer (Keychain / Credential Manager). Scripts can use `claudeline provider add <name> <url> [model …]` (key from stdin); `claudeline provider remove <name>` deletes one.
 
 ## Where data is stored
 
