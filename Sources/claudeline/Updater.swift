@@ -4,7 +4,7 @@ import Foundation
 // exists, the next start installs it in the background (the same one-line installer, without
 // questions) and the start after that runs the new version.
 
-let claudelineVersion = "1.3.2"
+let claudelineVersion = "1.3.3"
 
 enum Updater {
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/claudeline")

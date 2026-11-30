@@ -7,8 +7,10 @@ import Foundation
 
 /// Starts `exe` in the foreground process group. `stdinFD` / `stdoutFD`, when given, replace stdin
 /// and stdout+stderr. Ctrl-C reaches the child normally; claudeline ignores it while waiting.
+/// `ownGroup` starts it as leader of a new process group instead, so the caller can `kill(-pid, …)` the whole tree.
 func spawnForeground(_ exe: String, _ args: [String], env: [String: String]? = nil,
-                     stdinFD: Int32? = nil, stdoutFD: Int32? = nil, closeInChild: [Int32] = []) -> pid_t? {
+                     stdinFD: Int32? = nil, stdoutFD: Int32? = nil, closeInChild: [Int32] = [],
+                     ownGroup: Bool = false) -> pid_t? {
     var actions: posix_spawn_file_actions_t?
     posix_spawn_file_actions_init(&actions)
     defer { posix_spawn_file_actions_destroy(&actions) }
@@ -27,7 +29,9 @@ func spawnForeground(_ exe: String, _ args: [String], env: [String: String]? = n
     sigemptyset(&defaults)
     sigaddset(&defaults, SIGINT)
     posix_spawnattr_setsigdefault(&attr, &defaults)
-    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
+    var flags = Int32(POSIX_SPAWN_SETSIGDEF)
+    if ownGroup { posix_spawnattr_setpgroup(&attr, 0); flags |= Int32(POSIX_SPAWN_SETPGROUP) }
+    posix_spawnattr_setflags(&attr, Int16(flags))
 
     let argv = ([exe] + args).map { strdup($0) } + [nil]
     let envList = (env ?? ProcessInfo.processInfo.environment).map { strdup("\($0.key)=\($0.value)") } + [nil]

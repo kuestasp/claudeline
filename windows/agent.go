@@ -85,11 +85,21 @@ func (a *ChatAgent) send(ctx context.Context, prompt string) {
 			return
 		}
 		for _, call := range calls {
+			// ctrl-c at an approval prompt cancels the whole reply; the remaining calls still need an answer.
+			if a.tools.aborted {
+				a.messages = append(a.messages, map[string]any{"role": "tool", "tool_call_id": call.ID, "content": "cancelled by user"})
+				continue
+			}
 			println2(c("  ⏺ "+call.Name+" ", "38;5;173") + c(previewArgs(call.Arguments), "90"))
 			result := a.tools.run(ctx, call.Name, call.Arguments)
 			first := strings.SplitN(result, "\n", 2)[0]
 			println2(c("    ⎿ "+truncate(first, 120), "90"))
 			a.messages = append(a.messages, map[string]any{"role": "tool", "tool_call_id": call.ID, "content": result})
+		}
+		if a.tools.aborted {
+			a.tools.aborted = false
+			println2(c("\n  ⏹ interrupted", "33"))
+			return
 		}
 	}
 	println2(c(fmt.Sprintf("  ✗ stopped after %d tool steps", maxSteps), "33"))

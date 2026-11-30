@@ -498,6 +498,9 @@ func connectAPI(ctx context.Context, rawKey, rawURL string, manualModels []strin
 	}
 	u, _ := url.Parse(base)
 	name := providerName(u.Hostname())
+	if name == "local" && u.Port() != "" {
+		name += "-" + u.Port() // Ollama and LM Studio side by side
+	}
 	probe := Provider{ID: name, Title: name, BaseURL: base}
 	ids, err := fetchModelIDs(ctx, probe, key)
 	if err != nil && len(manualModels) == 0 {

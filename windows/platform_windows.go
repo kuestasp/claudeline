@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -16,17 +17,45 @@ import (
 
 const platformName = "Windows"
 
+// Console state as found at startup, put back by restoreConsole so the parent shell isn't left changed.
+var (
+	savedModes   = map[windows.Handle]uint32{}
+	savedOutCP   uint32
+	savedInCP    uint32
+	consoleSaved bool
+)
+
 // enableVT turns on ANSI escape processing for console output (Windows 10 1607+).
 func enableVT() {
 	for _, h := range []windows.Handle{windows.Stdout, windows.Stderr} {
 		var mode uint32
 		if windows.GetConsoleMode(h, &mode) == nil {
+			savedModes[h] = mode
 			windows.SetConsoleMode(h, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING|windows.ENABLE_PROCESSED_OUTPUT)
 		}
 	}
 	// UTF-8 output so box drawing and ✻ render.
+	savedOutCP, _ = windows.GetConsoleOutputCP()
+	savedInCP, _ = windows.GetConsoleCP()
+	consoleSaved = true
 	windows.SetConsoleOutputCP(65001)
 	windows.SetConsoleCP(65001)
+}
+
+// restoreConsole puts back the code pages and output modes enableVT changed.
+func restoreConsole() {
+	if !consoleSaved {
+		return
+	}
+	for h, mode := range savedModes {
+		windows.SetConsoleMode(h, mode)
+	}
+	if savedOutCP != 0 {
+		windows.SetConsoleOutputCP(savedOutCP)
+	}
+	if savedInCP != 0 {
+		windows.SetConsoleCP(savedInCP)
+	}
 }
 
 // enableVTInput makes arrow keys and pastes arrive as VT escape sequences, like on macOS/Linux.
@@ -123,12 +152,22 @@ func shellCommand(command string) *exec.Cmd {
 	return exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command)
 }
 
+// killProcessTree stops the shell and everything it started.
+func killProcessTree(cmd *exec.Cmd) {
+	kill := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
+	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if kill.Run() != nil {
+		cmd.Process.Kill()
+	}
+}
+
 const shellToolName = "powershell"
 const shellToolDescription = "Run a PowerShell command in the working directory. Returns output and exit code."
 
 func editorCommand(path string) *exec.Cmd {
 	if e := os.Getenv("EDITOR"); e != "" {
-		return exec.Command(e, path)
+		parts := splitEditor(e)
+		return exec.Command(parts[0], append(parts[1:], path)...)
 	}
 	return exec.Command("notepad.exe", path)
 }

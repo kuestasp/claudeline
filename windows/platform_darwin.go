@@ -18,8 +18,9 @@ import (
 
 const platformName = "macOS (test build)"
 
-func enableVT()      {}
-func enableVTInput() {}
+func enableVT()       {}
+func restoreConsole() {}
+func enableVTInput()  {}
 
 // keyPressed: non-blocking read with VMIN=0/VTIME=0 (poll() doesn't work on macOS ttys).
 func keyPressed() bool {
@@ -68,14 +69,26 @@ func chooseFolder(start string) (string, bool) {
 	return path, true
 }
 
-func shellCommand(command string) *exec.Cmd { return exec.Command("/bin/zsh", "-c", command) }
+func shellCommand(command string) *exec.Cmd {
+	cmd := exec.Command("/bin/zsh", "-c", command)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
+// killProcessTree stops the shell and everything in its process group.
+func killProcessTree(cmd *exec.Cmd) {
+	if syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) != nil {
+		cmd.Process.Kill()
+	}
+}
 
 const shellToolName = "bash"
 const shellToolDescription = "Run a shell command with zsh in the working directory. Returns output and exit code."
 
 func editorCommand(path string) *exec.Cmd {
 	if e := os.Getenv("EDITOR"); e != "" {
-		return exec.Command(e, path)
+		parts := splitEditor(e)
+		return exec.Command(parts[0], append(parts[1:], path)...)
 	}
 	return exec.Command("nano", path)
 }

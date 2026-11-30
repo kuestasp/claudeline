@@ -44,10 +44,12 @@ func toolSchemas() []map[string]any {
 type ToolRunner struct {
 	AutoApprove   bool
 	alwaysAllowed map[string]bool
-	ask           func(question string) string // reads one answer line from the user
+	ask           func(question string) (answer string, interrupted bool) // reads one answer line from the user
+	// aborted is set when the user pressed ctrl-c at an approval prompt: the reply is cancelled.
+	aborted bool
 }
 
-func newToolRunner(auto bool, ask func(string) string) *ToolRunner {
+func newToolRunner(auto bool, ask func(string) (string, bool)) *ToolRunner {
 	return &ToolRunner{AutoApprove: auto, alwaysAllowed: map[string]bool{}, ask: ask}
 }
 
@@ -67,7 +69,12 @@ func (t *ToolRunner) approve(tool, summary string) bool {
 		return true
 	}
 	println2(c("  ? allow "+tool+": ", "33") + summary)
-	switch strings.ToLower(strings.TrimSpace(t.ask(c("    [y]es  [n]o  [a]lways for "+tool+" > ", "33")))) {
+	answer, interrupted := t.ask(c("    [y]es  [n]o  [a]lways for "+tool+" > ", "33"))
+	if interrupted {
+		t.aborted = true
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
 	case "y", "yes":
 		return true
 	case "a", "always":
@@ -198,6 +205,8 @@ func (t *ToolRunner) run(ctx context.Context, name, argsJSON string) string {
 		cmd.Dir = cwd()
 		var buf bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &buf, &buf
+		// A grandchild (npm run dev …) can keep the output pipe open after the shell is killed.
+		cmd.WaitDelay = 2 * time.Second
 		if err := cmd.Start(); err != nil {
 			return "error: " + err.Error()
 		}
@@ -208,7 +217,7 @@ func (t *ToolRunner) run(ctx context.Context, name, argsJSON string) string {
 		select {
 		case err = <-done:
 		case <-ctx.Done():
-			cmd.Process.Kill()
+			killProcessTree(cmd)
 			err = <-done
 			killed = ", stopped (timeout or ctrl-c)"
 		}

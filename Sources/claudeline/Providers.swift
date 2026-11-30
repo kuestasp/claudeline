@@ -203,22 +203,34 @@ func seenClaudeModels() -> [String] {
 enum Keychain {
     static let service = "claudeline"
 
-    private static func security(_ args: [String]) -> (status: Int32, output: String) {
+    private static func security(_ args: [String], input: String? = nil) -> (status: Int32, output: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         p.arguments = args
         let pipe = Pipe()
+        let stdin = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
-        p.standardInput = FileHandle.nullDevice
+        if input == nil { p.standardInput = FileHandle.nullDevice } else { p.standardInput = stdin }
         guard (try? p.run()) != nil else { return (127, "") }
+        if let input {
+            // We still hold the read end, so this can't raise SIGPIPE.
+            try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+            try? stdin.fileHandleForWriting.close()
+        }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return (p.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
+    /// The secret goes to `security -i` on stdin, never into argv where `ps` could show it.
     static func save(_ secret: String, for account: String) -> Bool {
-        security(["add-generic-password", "-U", "-s", service, "-a", account, "-w", secret]).status == 0
+        guard !secret.contains("\n"), !secret.contains("\r") else { return false }
+        func quoted(_ s: String) -> String {
+            "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        let command = "add-generic-password -U -s \(quoted(service)) -a \(quoted(account)) -w \(quoted(secret))\n"
+        return security(["-i"], input: command).status == 0
     }
 
     static func load(_ account: String) -> String? {
@@ -247,6 +259,8 @@ func isConnected(_ p: Provider) -> Bool {
 
 struct ProviderError: Error, CustomStringConvertible {
     let description: String
+    /// The endpoint has no usable /models (404, 405, or a reply that isn't a model list).
+    var endpointMissing = false
 }
 
 func listModels(_ p: Provider) async throws -> [String] {
@@ -287,11 +301,12 @@ func fetchModelIDs(base: URL, key: String, title: String) async throws -> [Strin
     }
     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
     guard code == 200 else {
-        throw ProviderError(description: "\(title) /models returned HTTP \(code): \(apiErrorMessage(String(decoding: data, as: UTF8.self)))")
+        throw ProviderError(description: "\(title) /models returned HTTP \(code): \(apiErrorMessage(String(decoding: data, as: UTF8.self)))",
+                            endpointMissing: code == 404 || code == 405)
     }
     guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let list = obj["data"] as? [[String: Any]] else {
-        throw ProviderError(description: "\(title) /models returned an unexpected response")
+        throw ProviderError(description: "\(title) /models returned an unexpected response", endpointMissing: true)
     }
     return list.compactMap { $0["id"] as? String }
 }
@@ -350,8 +365,8 @@ func connectAPI(key rawKey: String, url rawURL: String?, manualModels: [String] 
     do {
         ids = try await fetchModelIDs(base: baseURL, key: key, title: name)
     } catch {
-        // No model list: still usable when the user names the models.
-        guard !manualModels.isEmpty else { throw error }
+        // No model list: still usable when the user names the models. A bad key or an unreachable host is not that.
+        guard !manualModels.isEmpty, (error as? ProviderError)?.endpointMissing == true else { throw error }
     }
     let entry = try CustomProviders.add(id: name, baseURL: base, key: key, models: manualModels)
     return ConnectResult(provider: entry.provider, models: manualModels + ids.sorted().filter { !manualModels.contains($0) })

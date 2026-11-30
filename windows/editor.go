@@ -41,6 +41,8 @@ func slashSuggestions(input string, cmds []SlashCommand) []SlashCommand {
 type LineEditor struct {
 	cmds    []SlashCommand
 	history []string
+	// interrupted: the last read ended with ctrl-c on an empty line (as opposed to Enter).
+	interrupted bool
 }
 
 var stdinLines = bufio.NewReader(os.Stdin)
@@ -56,6 +58,7 @@ func readPlainLine() (string, bool) {
 
 // read returns the entered line; ok=false on ctrl-d with an empty line or end of input.
 func (e *LineEditor) read(prompt string) (string, bool) {
+	e.interrupted = false
 	in, err := openRaw()
 	if err != nil {
 		out(prompt)
@@ -161,6 +164,7 @@ func (e *LineEditor) read(prompt string) (string, bool) {
 		case kCtrlC:
 			if len(buf) == 0 {
 				finish()
+				e.interrupted = true
 				return "", true
 			}
 			set("")
@@ -233,9 +237,15 @@ func (e *LineEditor) read(prompt string) (string, bool) {
 
 // askLine reads one plain answer (y/n prompts, names). Uses the raw editor without suggestions.
 func askLine(prompt string) string {
+	s, _ := askLineInterruptible(prompt)
+	return s
+}
+
+// askLineInterruptible is askLine that also reports whether the user pressed ctrl-c.
+func askLineInterruptible(prompt string) (string, bool) {
 	e := &LineEditor{}
 	s, _ := e.read(prompt)
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(s), e.interrupted
 }
 
 // askSecret reads a line without showing it (API keys).

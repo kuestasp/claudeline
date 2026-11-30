@@ -31,16 +31,43 @@ struct AgentConfig: Codable {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try? enc.encode(self).write(to: Self.url, options: .atomic)
     }
+
+    /// The model to start with for a provider: the saved one, or its default.
+    func model(for p: Provider) -> String {
+        if let saved = models[p.rawValue], !saved.isEmpty { return saved }
+        return p.defaultModel
+    }
 }
 
 /// Reads a line without echoing it (for API keys).
 func readSecret(_ prompt: String) -> String? {
     print(prompt, terminator: ""); fflush(stdout)
     var old = termios()
-    let isTTY = tcgetattr(STDIN_FILENO, &old) == 0
-    if isTTY { var t = old; t.c_lflag &= ~tcflag_t(ECHO); tcsetattr(STDIN_FILENO, TCSAFLUSH, &t) }
-    defer { if isTTY { tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); print() } }
-    return readLine()?.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard tcgetattr(STDIN_FILENO, &old) == 0 else {
+        return readLine()?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    // ISIG off: ctrl-c arrives as byte 3 and cancels the prompt instead of killing claudeline mid-restore.
+    var raw = old
+    raw.c_lflag &= ~tcflag_t(ECHO | ICANON | ISIG)
+    withUnsafeMutableBytes(of: &raw.c_cc) { cc in cc[Int(VMIN)] = 1; cc[Int(VTIME)] = 0 }
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)
+    defer { tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); print() }
+
+    var bytes: [UInt8] = []
+    while true {
+        var b: UInt8 = 0
+        let n = read(STDIN_FILENO, &b, 1)
+        if n < 0 && errno == EINTR { continue }
+        guard n == 1 else { return bytes.isEmpty ? nil : String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+        switch b {
+        case 3: return nil                                   // ctrl-c
+        case 4: if bytes.isEmpty { return nil }              // ctrl-d on an empty line
+        case 10, 13: return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        case 127, 8: if !bytes.isEmpty { bytes.removeLast() }
+        case 21: bytes.removeAll()
+        default: if b >= 32 { bytes.append(b) }
+        }
+    }
 }
 
 struct SlashCommand { let name: String; let args: String; let help: String }
@@ -81,7 +108,7 @@ final class Repl {
     init(yolo: Bool) {
         self.yolo = yolo
         provider = Provider(rawValue: config.provider) ?? .claude
-        model = config.models[provider.rawValue] ?? provider.defaultModel
+        model = config.model(for: provider)
         tools = ToolRunner(autoApprove: yolo)
         claude = ClaudeCodeSession(model: model)
         if yolo { claude.permissionMode = "bypassPermissions" }
@@ -129,6 +156,10 @@ final class Repl {
     private var lastPrompt: String?
 
     private func send(_ prompt: String) async {
+        if model.isEmpty {
+            await ensureModel()
+            guard !model.isEmpty else { return }
+        }
         lastPrompt = prompt
         if provider == .claude {
             let session = claude
@@ -185,7 +216,7 @@ final class Repl {
         if isConnected(provider) { return true }
         if let other = Provider.allCases.first(where: isConnected) {
             provider = other
-            model = config.models[other.rawValue] ?? other.defaultModel
+            model = config.model(for: other)
             rebuild()
             return true
         }
@@ -198,7 +229,7 @@ final class Repl {
             }
             if let p = Provider.allCases.first(where: isConnected) {
                 provider = p
-                model = config.models[p.rawValue] ?? p.defaultModel
+                model = config.model(for: p)
                 rebuild()
                 return true
             }
@@ -232,7 +263,7 @@ final class Repl {
         case "/provider", "/providers": await switchProvider(arg)
         case "/model": await chooseModel(arg)
         case "/models": await printModels(arg)
-        case "/usage": _ = await cmdLimits()
+        case "/usage": _ = try? await cancellable { await cmdLimits() }
         case "/projects": await openProject()
         case "/intro": playIntro()
         case "/project": projectCommand(arg)
@@ -254,8 +285,7 @@ final class Repl {
         case "edit":
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-            let editor = ProcessInfo.processInfo.environment["EDITOR"] ?? "nano"
-            _ = runInteractive("/usr/bin/env", [editor, url.path])
+            _ = runInteractive("/bin/sh", ["-c", "${EDITOR:-nano} \"$1\"", "sh", url.path])
             rebuild(keepHistory: provider == .claude) // Claude picks it up next message; others need a fresh system message
             print(c(userSystemPrompt() != nil ? "  ✓ system prompt saved — used from the next message" : "  system prompt is empty", "90"))
         case "off":
@@ -463,9 +493,30 @@ final class Repl {
             guard isConnected(target) else { return }
         }
         provider = target
-        model = config.models[target.rawValue] ?? target.defaultModel
+        model = config.model(for: target)
         rebuild()
         print(c("  switched to \(target.title) · \(model)", "90"))
+        await ensureModel()
+    }
+
+    /// A provider with no default model (a custom endpoint nothing was detected on yet) would send `model: ""`.
+    private func ensureModel() async {
+        guard model.isEmpty else { return }
+        print(c("  \(provider.title) has no model set — pick one", "33"))
+        await chooseModel("")
+        if model.isEmpty { print(c("  no model set — /model picks one", "33")) }
+    }
+
+    private var workCancelled = false
+
+    /// Runs awaited network work so ctrl-c cancels it (`workCancelled` tells) instead of killing claudeline
+    /// with the terminal in a half-configured mode.
+    private func cancellable<T>(_ work: @escaping () async throws -> T) async throws -> T {
+        let task = Task { try await work() }
+        var result: Result<T, Error>?
+        await withInterruptAsync({ task.cancel() }) { result = await task.result }
+        workCancelled = task.isCancelled
+        return try result!.get()
     }
 
     /// `/connect [url]`: paste an API key (plus the endpoint URL for anything that isn't OpenAI,
@@ -489,16 +540,18 @@ final class Repl {
             if !answer.isEmpty { url = answer }
         }
         print(c("  checking the key and loading models…", "90"))
+        let endpoint = url
         var result: ConnectResult
         do {
-            result = try await connectAPI(key: key, url: url)
+            result = try await cancellable { try await connectAPI(key: key, url: endpoint) }
         } catch {
             print(c("  ✗ \(friendlyError(error))", "31"))
-            guard let url, detectBuiltin(key: key, url: url) == nil else { return false }
+            // Naming models by hand only helps when the endpoint lacks /models — not for a bad key or an unreachable host.
+            guard let url, detectBuiltin(key: key, url: url) == nil, (error as? ProviderError)?.endpointMissing == true else { return false }
             let manual = ask("This endpoint has no model list. Type model ids, comma-separated (Enter cancels):")
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             guard !manual.isEmpty else { print(c("  cancelled", "90")); return false }
-            do { result = try await connectAPI(key: key, url: url, manualModels: manual) } catch {
+            do { result = try await cancellable { try await connectAPI(key: key, url: url, manualModels: manual) } } catch {
                 print(c("  ✗ \(friendlyError(error))", "31")); return false
             }
         }
@@ -506,7 +559,11 @@ final class Repl {
         print(c("  ✓ connected \(p.title) — \(result.models.count) models · key in Keychain, only on this Mac", "32"))
         guard !result.models.isEmpty else { return true }
         let rows = result.models.map { padRight($0, 34) + c(displayModelName($0), "90") }
-        let pick = pickList(title: "Pick a model for \(p.title)", rows: rows, search: result.models) ?? 0
+        guard let pick = pickList(title: "Pick a model for \(p.title)", rows: rows, search: result.models) else {
+            // Esc: the key is saved, but nothing was chosen, so the active provider stays as it is.
+            print(c("  provider unchanged — /provider \(p.rawValue) to switch to it", "90"))
+            return true
+        }
         provider = p
         model = result.models[pick]
         rebuild()
@@ -531,7 +588,6 @@ final class Repl {
         }
         // One list with every model from every provider; picking one switches provider too.
         struct Entry { let provider: Provider; let model: String?; let label: String }
-        var entries: [Entry] = []
         let claudeNotes = ["opus": "Claude Opus (latest) · most capable", "sonnet": "Claude Sonnet (latest) · fast + smart",
                            "haiku": "Claude Haiku (latest) · fastest", "opusplan": "Opus plans, Sonnet codes"]
         print(c("  loading models…", "90"))
@@ -539,26 +595,38 @@ final class Repl {
         var savedTTY = termios()
         let ttyOK = tcgetattr(STDIN_FILENO, &savedTTY) == 0
         if ttyOK { var quiet = savedTTY; quiet.c_lflag &= ~tcflag_t(ECHO | ICANON); tcsetattr(STDIN_FILENO, TCSANOW, &quiet) }
-        for p in Provider.allCases {
-            guard isConnected(p) else {
-                entries.append(Entry(provider: p, model: nil, label: c("○ \(padRight(p.rawValue, 11)) sign in to use \(p.title) models", "90")))
-                continue
-            }
-            do {
-                for m in try await listModels(p) {
-                    let current = p == provider && m == model
-                    let note = p == .claude ? (claudeNotes[m] ?? "") : displayModelName(m)
-                    entries.append(Entry(provider: p, model: m,
-                                         label: (current ? "● " : "  ") + padRight(p.rawValue, 11) + " " + padRight(m, 28) + c(note, "90")))
+        let (currentProvider, currentModel) = (provider, model)
+        // ctrl-c cancels the loading; the terminal is restored below either way.
+        let loading = Task { () -> [Entry] in
+            var found: [Entry] = []
+            for p in Provider.allCases {
+                if Task.isCancelled { break }
+                guard isConnected(p) else {
+                    found.append(Entry(provider: p, model: nil, label: c("○ \(padRight(p.rawValue, 11)) sign in to use \(p.title) models", "90")))
+                    continue
                 }
-            } catch {
-                entries.append(Entry(provider: p, model: nil, label: c("✗ \(padRight(p.rawValue, 11)) \(error)", "31")))
+                do {
+                    for m in try await listModels(p) {
+                        let current = p == currentProvider && m == currentModel
+                        let note = p == .claude ? (claudeNotes[m] ?? "") : displayModelName(m)
+                        found.append(Entry(provider: p, model: m,
+                                           label: (current ? "● " : "  ") + padRight(p.rawValue, 11) + " " + padRight(m, 28) + c(note, "90")))
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                    found.append(Entry(provider: p, model: nil, label: c("✗ \(padRight(p.rawValue, 11)) \(error)", "31")))
+                }
             }
+            return found
         }
+        var loaded: [Entry] = []
+        await withInterruptAsync({ loading.cancel() }) { loaded = await loading.value }
         if ttyOK {
             tcsetattr(STDIN_FILENO, TCSANOW, &savedTTY)
             tcflush(STDIN_FILENO, TCIFLUSH)   // drop keys typed while waiting
         }
+        if loading.isCancelled { print(c("  cancelled", "90")); return }
+        let entries = loaded
         let initial = entries.firstIndex { $0.provider == provider && $0.model == model } ?? 0
         guard let i = pickList(title: "Models", rows: entries.map(\.label),
                                search: entries.map { "\($0.provider.rawValue) \($0.model ?? "sign in login")" },
@@ -581,11 +649,12 @@ final class Repl {
         guard !targets.isEmpty else { print(c("  nothing connected — /login", "33")); return }
         for p in targets {
             do {
-                let models = try await listModels(p)
+                let models = try await cancellable { try await listModels(p) }
                 print(c("  \(p.title) — \(models.count) models", "1"))
                 for m in models { print("    \(p.rawValue):\(m)") }
             } catch {
                 print(c("  ✗ \(error)", "31"))
+                if workCancelled { return }
             }
         }
     }

@@ -40,11 +40,14 @@ final class ToolRunner {
 
     /// Asks before anything that changes the machine. "a" allows that tool for the rest of the session.
     private func approve(_ tool: String, _ summary: String) -> Bool {
+        if Task.isCancelled { return false }
         if autoApprove || alwaysAllowed.contains(tool) { return true }
         print(c("  ? allow \(tool): ", "33") + summary)
         print(c("    [y]es  [n]o  [a]lways for \(tool) > ", "33"), terminator: "")
         fflush(stdout)
-        switch readLine()?.lowercased().trimmingCharacters(in: .whitespaces) {
+        let answer = readLine()?.lowercased().trimmingCharacters(in: .whitespaces)
+        if Task.isCancelled { return false }   // ctrl-c while the prompt was waiting
+        switch answer {
         case "y", "yes": return true
         case "a", "always": alwaysAllowed.insert(tool); return true
         default: return false
@@ -124,24 +127,63 @@ final class ToolRunner {
     private func bash(_ a: [String: Any]) -> String {
         guard let cmd = a["command"] as? String else { return "error: command is required" }
         guard approve("bash", c(cmd, "1")) else { return "denied by user" }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = ["-c", cmd]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return "error: \(error.localizedDescription)" }
 
-        // Kill commands that run longer than 2 minutes.
-        let timer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: timer)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        timer.cancel()
+        // The command runs as leader of its own process group so a timeout or ctrl-c can kill everything it started.
+        var fds: [Int32] = [0, 0]
+        guard pipe(&fds) == 0 else { return "error: cannot create a pipe" }
+        let (readFD, writeFD) = (fds[0], fds[1])
+        let nullFD = open("/dev/null", O_RDONLY)
+        defer { close(readFD); if nullFD >= 0 { close(nullFD) } }
+        guard let pid = spawnForeground("/bin/zsh", ["-c", cmd], stdinFD: nullFD >= 0 ? nullFD : nil,
+                                        stdoutFD: writeFD, closeInChild: [readFD], ownGroup: true) else {
+            close(writeFD)
+            return "error: cannot start /bin/zsh"
+        }
+        close(writeFD)
+        _ = fcntl(readFD, F_SETFL, fcntl(readFD, F_GETFL) | O_NONBLOCK)
+
+        // Read with poll instead of to EOF: a background child (`server &`) keeps the pipe open after the
+        // shell exits, and EOF would never come.
+        let started = Date()
+        let grace: TimeInterval = 0.3
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        let capacity = chunk.count
+        var eof = false, exited = false, timedOut = false, interrupted = false
+        var status: Int32 = 0
+        var stopAt: Date?   // once set, read for at most this much longer
+        while true {
+            if !timedOut, !interrupted, !exited {
+                if Task.isCancelled { interrupted = true } else if Date().timeIntervalSince(started) > 120 { timedOut = true }
+                if interrupted || timedOut { kill(-pid, SIGKILL); stopAt = Date().addingTimeInterval(1) }
+            }
+            if !eof {
+                var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+                _ = poll(&pfd, 1, 50)
+                while true {
+                    let n = read(readFD, &chunk, capacity)
+                    if n > 0 { data.append(chunk, count: n) } else if n == 0 { eof = true; break } else if errno != EINTR { break }
+                }
+            } else {
+                usleep(20_000)
+            }
+            if !exited {
+                let r = waitpid(pid, &status, WNOHANG)
+                if r == pid || (r < 0 && errno != EINTR) {
+                    exited = true
+                    if stopAt == nil { stopAt = Date().addingTimeInterval(grace) }
+                }
+            }
+            if exited && eof { break }
+            if let stopAt, Date() > stopAt { break }
+        }
+        if !exited { _ = waitpid(pid, &status, WNOHANG) }
 
         var out = String(decoding: data, as: UTF8.self)
         if out.count > 30_000 { out = String(out.prefix(15_000)) + "\n… [truncated] …\n" + String(out.suffix(15_000)) }
-        return out + "\n[exit \(p.terminationStatus)\(p.terminationReason == .uncaughtSignal ? ", killed after 120s" : "")]"
+        let sig = status & 0x7f
+        let code = sig == 0 ? (status >> 8) & 0xff : 128 + sig
+        let note = timedOut ? ", killed after 120s" : interrupted ? ", interrupted" : sig != 0 ? ", killed by signal \(sig)" : ""
+        return out + "\n[exit \(code)\(note)]"
     }
 }

@@ -4,8 +4,79 @@ import Foundation
 // prompt and narrows the list as you type. ↑↓ select, Tab completes, Enter runs, Esc hides.
 // Also: ←→, ctrl-a/e (home/end), ctrl-u (clear), ↑↓ history, ctrl-c (clear line), ctrl-d (quit on empty).
 
+/// Terminal columns one character takes: 0 for controls and combining marks, 2 for CJK and emoji.
+/// (wcwidth returns -1 for everything non-ASCII in the C locale a Swift binary runs in.)
+private func charWidth(_ ch: Character) -> Int {
+    guard let scalar = ch.unicodeScalars.first else { return 0 }
+    let v = scalar.value
+    if v < 0x20 || (0x7F..<0xA0).contains(v) { return 0 }
+    if v < 0x300 { return 1 }
+    if (0x300...0x36F).contains(v) || (0x200B...0x200F).contains(v) || (0xFE00...0xFE0F).contains(v) { return 0 }
+    let wide: [ClosedRange<UInt32>] = [0x1100...0x115F, 0x2E80...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE6F,
+                                       0xFF00...0xFF60, 0xFFE0...0xFFE6, 0x1F300...0x1F64F, 0x1F680...0x1F6FF,
+                                       0x1F900...0x1F9FF, 0x20000...0x3FFFD]
+    return wide.contains { $0.contains(v) } ? 2 : 1
+}
+
+/// Splits a string into display tokens: each ANSI escape sequence (width 0) and each visible character.
+private func displayTokens(_ s: String) -> [(text: String, width: Int)] {
+    let chars = Array(s)
+    var tokens: [(text: String, width: Int)] = []
+    var i = 0
+    while i < chars.count {
+        if chars[i] == "\u{1B}", i + 1 < chars.count, chars[i + 1] == "[" {
+            var j = i + 2
+            while j < chars.count, !(chars[j].isASCII && chars[j].isLetter) { j += 1 }
+            let end = min(j, chars.count - 1)
+            tokens.append((String(chars[i...end]), 0))
+            i = end + 1
+        } else {
+            tokens.append((String(chars[i]), charWidth(chars[i])))
+            i += 1
+        }
+    }
+    return tokens
+}
+
 private func visibleWidth(_ s: String) -> Int {
-    s.replacingOccurrences(of: "\u{1B}\\[[0-9;?]*[A-Za-z]", with: "", options: .regularExpression).count
+    displayTokens(s).reduce(0) { $0 + $1.width }
+}
+
+/// Shortens a prompt to `width` columns by cutting the middle ("✻ prov · long mod… ❯ "): the start and the
+/// last two characters stay, escape sequences are all kept so colours still close.
+private func fitPrompt(_ s: String, to width: Int) -> String {
+    let tokens = displayTokens(s)
+    guard tokens.reduce(0, { $0 + $1.width }) > width else { return s }
+    let tailColumns = 2
+    let headColumns = max(0, width - tailColumns - 1)
+    let visible = tokens.indices.filter { tokens[$0].width > 0 }
+    var keep = Set<Int>()
+    var used = 0
+    for i in visible {
+        if used + tokens[i].width > headColumns { break }
+        used += tokens[i].width
+        keep.insert(i)
+    }
+    used = 0
+    for i in visible.reversed() {
+        if used + tokens[i].width > tailColumns { break }
+        used += tokens[i].width
+        keep.insert(i)
+    }
+    var out = ""
+    var cut = false
+    for (i, token) in tokens.enumerated() {
+        if token.width == 0 || keep.contains(i) { out += token.text } else if !cut { out += "…"; cut = true }
+    }
+    return out
+}
+
+/// What the editor draws for a buffer character: tabs become a space, newlines ⏎, other control bytes ·.
+private func glyph(_ ch: Character) -> Character {
+    if ch == "\n" { return "⏎" }
+    if ch == "\t" { return " " }
+    if let v = ch.unicodeScalars.first?.value, v < 32 || v == 127 { return "·" }
+    return ch
 }
 
 private func terminalColumns() -> Int {
@@ -62,13 +133,27 @@ final class LineEditor {
 
         func render(showMenu: Bool = true) {
             let cols = terminalColumns()
-            let promptWidth = visibleWidth(prompt)
-            // Keep the cursor visible on long input by scrolling the text horizontally.
+            // A prompt wider than the terminal wraps and every redraw leaves a copy behind: keep room for typing.
+            let fitted = fitPrompt(prompt, to: max(4, cols - 21))
+            let promptWidth = visibleWidth(fitted)
+            // Keep the cursor visible on long input by scrolling the text horizontally (in columns, not characters).
             let room = max(10, cols - promptWidth - 1)
-            let start = max(0, cursor - room + 1)
-            // Newlines from pastes show as ⏎ so the input stays on one line.
-            let shown = String(buffer[start..<min(buffer.count, start + room)]).replacingOccurrences(of: "\n", with: "⏎")
-            var out = "\r\u{1B}[J" + prompt + shown
+            var start = cursor, beforeCursor = 0
+            while start > 0 {
+                let w = charWidth(glyph(buffer[start - 1]))
+                if beforeCursor + w > room - 1 { break }
+                beforeCursor += w
+                start -= 1
+            }
+            var end = cursor, used = beforeCursor
+            while end < buffer.count {
+                let w = charWidth(glyph(buffer[end]))
+                if used + w > room { break }
+                used += w
+                end += 1
+            }
+            let shown = String(buffer[start..<end].map(glyph))
+            var out = "\r\u{1B}[J" + fitted + shown
 
             let items = showMenu ? suggestions() : []
             var lines = 0
@@ -93,7 +178,7 @@ final class LineEditor {
                 }
                 out += "\u{1B}[\(lines)A"
             }
-            let col = promptWidth + (cursor - start)
+            let col = promptWidth + beforeCursor
             out += "\r" + (col > 0 ? "\u{1B}[\(col)C" : "")
             writeOut(out)
         }
@@ -152,8 +237,19 @@ final class LineEditor {
                 if cursor > 0 { buffer.remove(at: cursor - 1); cursor -= 1; selected = 0; menuHidden = false }
             case 27:
                 guard let b1 = readByte(timeoutTenths: 1) else { menuHidden = true; break } // lone Esc
-                guard b1 == 91 || b1 == 79, let b2 = readByte(timeoutTenths: 1) else { break }
-                switch b2 {
+                guard b1 == 91 || b1 == 79, var final = readByte(timeoutTenths: 1) else { break }
+                // CSI: parameter/intermediate bytes (0x20–0x3F) run until a final byte (0x40–0x7E), so Ctrl/Alt+arrows
+                // (ESC [ 1 ; 5 C), PageUp (ESC [ 5 ~) and friends are consumed whole instead of leaking into the text.
+                var params: [UInt8] = []
+                if b1 == 91 {
+                    while final < 0x40 || final > 0x7E {
+                        params.append(final)
+                        guard params.count < 32, let n = readByte(timeoutTenths: 1) else { final = 0; break }
+                        final = n
+                    }
+                }
+                let firstParam = String(decoding: params.prefix { $0 != 59 }, as: UTF8.self)
+                switch final {
                 case 65: // ↑
                     if !items.isEmpty { selected = max(0, selected - 1) }
                     else if historyIndex > 0 {
@@ -171,25 +267,28 @@ final class LineEditor {
                 case 68: cursor = max(0, cursor - 1)
                 case 72: cursor = 0
                 case 70: cursor = buffer.count
-                case 51: _ = readByte(timeoutTenths: 1); if cursor < buffer.count { buffer.remove(at: cursor) } // Delete
-                case 50: // ESC [ 2 0 0 ~ starts a paste; insert everything verbatim until ESC [ 2 0 1 ~
-                    var marker: [UInt8] = []
-                    for _ in 0..<3 { if let n = readByte(timeoutTenths: 1) { marker.append(n) } }
-                    guard marker == Array("00~".utf8) else { break }
-                    var pasted: [UInt8] = []
-                    let end = Array("\u{1B}[201~".utf8)
-                    while let n = readByte(timeoutTenths: 10) {
-                        pasted.append(n)
-                        if pasted.count >= end.count, Array(pasted.suffix(end.count)) == end {
-                            pasted.removeLast(end.count)
-                            break
+                case 126: // ESC [ n ~
+                    switch firstParam {
+                    case "3": if cursor < buffer.count { buffer.remove(at: cursor) } // Delete
+                    case "1", "7": cursor = 0
+                    case "4", "8": cursor = buffer.count
+                    case "200": // paste start: insert everything verbatim until ESC [ 2 0 1 ~
+                        var pasted: [UInt8] = []
+                        let end = Array("\u{1B}[201~".utf8)
+                        while let n = readByte(timeoutTenths: 10) {
+                            pasted.append(n)
+                            if pasted.count >= end.count, Array(pasted.suffix(end.count)) == end {
+                                pasted.removeLast(end.count)
+                                break
+                            }
                         }
+                        let text = String(decoding: pasted, as: UTF8.self)
+                            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                        for ch in text { buffer.insert(ch, at: cursor); cursor += 1 }
+                        selected = 0
+                        menuHidden = true
+                    default: break
                     }
-                    let text = String(decoding: pasted, as: UTF8.self)
-                        .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-                    for ch in text { buffer.insert(ch, at: cursor); cursor += 1 }
-                    selected = 0
-                    menuHidden = true
                 default: break
                 }
             default:

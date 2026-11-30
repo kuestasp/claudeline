@@ -111,20 +111,30 @@ final class Terminal {
         case 16: return .up                             // ctrl-p
         case 14: return .down                           // ctrl-n
         case 27:
-            // Lone ESC cancels; ESC [ A/B are arrows. poll() doesn't work on ttys on macOS,
-            // so wait for the rest of the sequence with a 100ms VTIME read instead.
+            // Lone ESC cancels; CSI (ESC [ … final) and SS3 (ESC O x) sequences are consumed whole so their
+            // tail never lands in the filter. poll() doesn't work on ttys on macOS, so wait for each
+            // byte with a 100ms VTIME read instead.
             var t = termios()
             tcgetattr(fd, &t)
             let saved = t
             withUnsafeMutableBytes(of: &t.c_cc) { cc in cc[Int(VMIN)] = 0; cc[Int(VTIME)] = 1 }
             tcsetattr(fd, TCSANOW, &t)
             defer { var s = saved; tcsetattr(fd, TCSANOW, &s) }
-            var seq = [UInt8](repeating: 0, count: 2)
-            let n = read(fd, &seq, 2)
-            if n <= 0 { return .cancel }
-            if n == 1 { _ = read(fd, &seq[1], 1) }
-            guard seq[0] == 91 else { return .other }
-            return seq[1] == 65 ? .up : seq[1] == 66 ? .down : .other
+            func next() -> UInt8? {
+                var byte: UInt8 = 0
+                return read(fd, &byte, 1) == 1 ? byte : nil
+            }
+            guard let intro = next() else { return .cancel }
+            guard intro == 91 || intro == 79, var final = next() else { return .other }
+            if intro == 91 {
+                var count = 0
+                while final < 0x40 || final > 0x7E {   // parameter and intermediate bytes
+                    count += 1
+                    guard count < 32, let n = next() else { return .other }
+                    final = n
+                }
+            }
+            return final == 65 ? .up : final == 66 ? .down : .other
         default:
             guard b >= 32, b < 127 else { return .other }
             return .char(Character(UnicodeScalar(b)))

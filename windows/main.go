@@ -38,9 +38,15 @@ func usageText() string {
 `
 }
 
+// exit restores the console before leaving, since os.Exit skips main's defer.
+func exit(code int) {
+	restoreConsole()
+	os.Exit(code)
+}
+
 func fail(msg string, code int) {
 	fmt.Fprintln(os.Stderr, "claudeline: "+msg)
-	os.Exit(code)
+	exit(code)
 }
 
 func flagValue(args []string, name string) (string, bool) {
@@ -63,6 +69,7 @@ func hasFlag(args []string, name string) bool {
 
 func main() {
 	enableVT()
+	defer restoreConsole()
 	args := os.Args[1:]
 	first := ""
 	if len(args) > 0 {
@@ -88,11 +95,11 @@ func main() {
 		claudeLogout()
 	case "account", "whoami":
 		if !cmdAccount() {
-			os.Exit(1)
+			exit(1)
 		}
 	case "limits":
 		if !cmdLimits() {
-			os.Exit(1)
+			exit(1)
 		}
 	case "usage":
 		days := 0
@@ -115,6 +122,7 @@ func main() {
 		fmt.Print(buildPrompt(dir, !strings.EqualFold(okFlag, "false")))
 	case "font":
 		os.Remove(filepath.Join(configDir(), "font-setup"))
+		os.Remove(filepath.Join(configDir(), "font-setup-failed"))
 		ensureFont()
 	case "refresh":
 		refreshStatus()
@@ -130,7 +138,7 @@ func main() {
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm "+installPS1+" | iex")
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		if err := runIgnoringInterrupt(cmd); err != nil {
-			os.Exit(1)
+			exit(1)
 		}
 	case "-h", "--help", "help":
 		fmt.Print(usageText())
@@ -138,7 +146,7 @@ func main() {
 		fmt.Println("claudeline " + version + " (" + platformName + ")")
 	default:
 		fmt.Print(usageText())
-		os.Exit(2)
+		exit(2)
 	}
 }
 
@@ -171,7 +179,7 @@ func cmdProjects(pick bool) {
 	}
 	i := pickList("Projects", rows, search, 0)
 	if i < 0 {
-		os.Exit(130)
+		exit(130)
 	}
 	fmt.Println(projects[i].Path)
 }

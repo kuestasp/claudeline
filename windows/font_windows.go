@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,6 +25,8 @@ const (
 	fontVersion = "meslo-3.5.1"
 	fontBase    = "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/Meslo/S"
 	fontFace    = "MesloLGS Nerd Font"
+
+	fontFailedMarker = "font-setup-failed"
 )
 
 var fontStyles = map[string]string{"Regular": "Regular", "Bold": "Bold", "Italic": "Italic", "BoldItalic": "Bold Italic"}
@@ -41,16 +44,28 @@ func fontInstalled() bool {
 	return false
 }
 
+// fontRetryAfter: after a failed download, don't try again at every start for this long.
+const fontRetryAfter = 24 * time.Hour
+
 func ensureFont() {
 	marker := filepath.Join(configDir(), "font-setup")
+	failMarker := filepath.Join(configDir(), fontFailedMarker)
 	if data, _ := os.ReadFile(marker); string(data) == fontVersion && fontInstalled() {
 		return
 	}
 	var changed []string
 	if !fontInstalled() {
+		if info, err := os.Stat(failMarker); err == nil && time.Since(info.ModTime()) < fontRetryAfter {
+			return
+		}
 		println2(c("  setting up the icon font (one time)…", "90"))
-		if installFont() == nil {
+		if err := installFont(); err == nil {
 			changed = append(changed, "installed "+fontFace)
+			os.Remove(failMarker)
+		} else {
+			os.MkdirAll(configDir(), 0o700)
+			os.WriteFile(failMarker, []byte(err.Error()), 0o600)
+			println2(c("  ✗ couldn't download the icon font — will retry tomorrow (claudeline font retries now)", "33"))
 		}
 	}
 	if fontInstalled() && setTerminalFont() {
@@ -82,7 +97,16 @@ func installFont() error {
 		return err
 	}
 	defer key.Close()
-	client := &http.Client{Timeout: 60 * time.Second}
+	// Fail fast when GitHub is unreachable; the overall timeout still bounds slow downloads.
+	client := &http.Client{
+		Timeout: 60 * time.Second,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+		},
+	}
 	for style, label := range fontStyles {
 		file := "MesloLGSNerdFont-" + style + ".ttf"
 		target := filepath.Join(dir, file)

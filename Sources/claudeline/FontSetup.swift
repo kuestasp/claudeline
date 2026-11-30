@@ -11,7 +11,14 @@ enum FontSetup {
     static let userFonts = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Fonts")
     static let marker = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".config/claudeline/font-setup")
+    /// Touched when the download fails, so an offline machine retries once a day instead of on every start.
+    static let failedMarker = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/claudeline/font-setup-failed")
 
+    static var recentlyFailed: Bool {
+        guard let modified = (try? FileManager.default.attributesOfItem(atPath: failedMarker.path))?[.modificationDate] as? Date else { return false }
+        return Date().timeIntervalSince(modified) < 86_400
+    }
     static var installed: Bool {
         ["Library/Fonts", "/Library/Fonts"].contains { dir in
             let root = dir.hasPrefix("/") ? URL(fileURLWithPath: dir) : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(dir)
@@ -22,17 +29,25 @@ enum FontSetup {
     /// Installs the font if missing and switches Terminal.app to it. Silent unless it changes something.
     static func ensure() {
         if (try? String(contentsOf: marker, encoding: .utf8)) == version, installed { return }
+        if !installed, recentlyFailed { return }
         var changed: [String] = []
         if !installed {
             print(c("  setting up the icon font (one time)…", "90"))
             try? FileManager.default.createDirectory(at: userFonts, withIntermediateDirectories: true)
             for style in styles {
                 let file = "MesloLGSNerdFont-\(style).ttf"
-                if runQuiet("/usr/bin/curl", ["-fsSL", "--max-time", "60", "\(base)/\(file)", "-o", userFonts.appendingPathComponent(file).path]) != 0 {
+                if runQuiet("/usr/bin/curl", ["-fsSL", "--connect-timeout", "5", "--max-time", "60", "\(base)/\(file)", "-o", userFonts.appendingPathComponent(file).path]) != 0 {
                     try? FileManager.default.removeItem(at: userFonts.appendingPathComponent(file))
+                    break   // no network (or blocked): don't wait through the remaining styles
                 }
             }
-            if installed { changed.append("installed MesloLGS Nerd Font") }
+            if installed {
+                changed.append("installed MesloLGS Nerd Font")
+                try? FileManager.default.removeItem(at: failedMarker)
+            } else {
+                try? FileManager.default.createDirectory(at: failedMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data().write(to: failedMarker)
+            }
         }
         if installed, ProcessInfo.processInfo.environment["TERM_PROGRAM"] == "Apple_Terminal" {
             let script = ["tell application \"Terminal\"", "repeat with s in settings sets",

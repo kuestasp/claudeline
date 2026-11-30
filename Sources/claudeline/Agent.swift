@@ -47,6 +47,12 @@ final class ChatAgent {
                 return
             }
 
+            if reply.text.isEmpty && reply.calls.isEmpty {
+                // Reasoning-only or cut-off stream. An assistant message with null content would make later requests fail.
+                print(c("  ⚠ \(provider.title) returned no answer (it may have run out of tokens while thinking) — try again or /model", "33"))
+                if step == 0 { messages.removeSubrange(startCount...) }
+                return
+            }
             var assistant: [String: Any] = ["role": "assistant", "content": reply.text.isEmpty ? NSNull() : reply.text]
             if !reply.calls.isEmpty {
                 assistant["tool_calls"] = reply.calls.map {
@@ -57,6 +63,11 @@ final class ChatAgent {
             if reply.calls.isEmpty { return }
 
             for call in reply.calls {
+                // After ctrl-c every call still needs a tool message, but none may run.
+                if Task.isCancelled {
+                    messages.append(["role": "tool", "tool_call_id": call.id, "content": "interrupted by user"])
+                    continue
+                }
                 print(c("  ⏺ \(call.name) ", "38;5;173") + c(preview(call.arguments), "90"))
                 let result = tools.run(call.name, call.arguments)
                 print(c("    ⎿ " + (result.split(separator: "\n").first.map(String.init) ?? "").prefix(120), "90"))

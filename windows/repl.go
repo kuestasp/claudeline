@@ -54,7 +54,7 @@ func newRepl(yolo bool) *Repl {
 	}
 	r.provider = p
 	r.model = r.modelFor(p)
-	r.tools = newToolRunner(yolo, func(q string) string { return askLine(q) })
+	r.tools = newToolRunner(yolo, askLineInterruptible)
 	r.claude = &ClaudeSession{Model: r.model, PermissionMode: "acceptEdits"}
 	if yolo {
 		r.claude.PermissionMode = "bypassPermissions"
@@ -119,12 +119,12 @@ func (r *Repl) run() {
 			}
 			continue
 		}
+		r.lastPrompt = input
 		r.send(input)
 	}
 }
 
 func (r *Repl) send(prompt string) {
-	r.lastPrompt = prompt
 	ctx, stop := interruptibleContext()
 	defer stop()
 	if r.provider.ID == "claude" {
@@ -456,6 +456,19 @@ func (r *Repl) initAgents() {
 	}
 }
 
+// splitEditor turns $EDITOR such as `code --wait` into command and arguments; a value that is
+// itself an existing path (C:\Program Files\…\editor.exe) stays whole.
+func splitEditor(e string) []string {
+	e = strings.TrimSpace(e)
+	if _, err := os.Stat(e); err == nil {
+		return []string{e}
+	}
+	if parts := strings.Fields(e); len(parts) > 0 {
+		return parts
+	}
+	return []string{e}
+}
+
 func (r *Repl) systemPrompt(arg string) {
 	path := userSystemPromptPath()
 	switch arg {
@@ -466,7 +479,10 @@ func (r *Repl) systemPrompt(arg string) {
 		}
 		cmd := editorCommand(path)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		runIgnoringInterrupt(cmd)
+		if err := runIgnoringInterrupt(cmd); err != nil {
+			println2(c("  ✗ editor failed: "+err.Error()+" — set EDITOR to a command that blocks until you close the file (e.g. \"code --wait\")", "31"))
+			return
+		}
 		r.rebuild(r.provider.ID == "claude")
 		if userSystemPrompt() != "" {
 			println2(c("  ✓ system prompt saved — used from the next message", "90"))
@@ -553,6 +569,12 @@ func (r *Repl) logout(arg string) {
 		claudeLogout()
 	} else {
 		secretDelete(p.ID)
+	}
+	if p.ID != "claude" {
+		if _, ok := apiKey(p); ok {
+			println2(c("  ✓ saved key removed, but "+p.Title+" is still connected through an environment variable — unset it", "33"))
+			return
+		}
 	}
 	println2(c("  ○ "+p.Title+" signed out", "90"))
 }
@@ -666,7 +688,11 @@ func (r *Repl) connect(presetURL, argURL string) bool {
 	for i, m := range res.models {
 		rows[i] = padRight(m, 34) + c(displayModelName(m), "90")
 	}
-	pick := max(0, pickList("Pick a model for "+res.provider.Title, rows, res.models, 0))
+	pick := pickList("Pick a model for "+res.provider.Title, rows, res.models, 0)
+	if pick < 0 {
+		println2(c("  connected — /model picks one", "90"))
+		return true
+	}
 	r.provider, r.model = res.provider, res.models[pick]
 	r.rebuild(false)
 	println2(c("  using "+r.provider.ID+" · "+r.model+" — /model switches any time", "90"))

@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"time"
@@ -58,8 +59,8 @@ func wordmarkLetters(maxWidth int) (letters []letter, width, height int) {
 }
 
 type cell struct {
-	ch    rune
-	color int
+	ch        rune
+	color, bg int
 }
 
 type canvas struct {
@@ -71,107 +72,187 @@ func newCanvas(w, h int) *canvas { return &canvas{w: w, h: h, cells: make([]cell
 
 func (cv *canvas) clear() {
 	for i := range cv.cells {
-		cv.cells[i] = cell{' ', -1}
+		cv.cells[i] = cell{' ', -1, -1}
 	}
 }
 
-func (cv *canvas) set(x, y int, ch rune, color int) {
+func (cv *canvas) set(x, y int, ch rune, color int) { cv.setBg(x, y, ch, color, -1) }
+
+func (cv *canvas) setBg(x, y int, ch rune, color, bg int) {
 	if x >= 0 && y >= 0 && x < cv.w && y < cv.h {
-		cv.cells[y*cv.w+x] = cell{ch, color}
+		cv.cells[y*cv.w+x] = cell{ch, color, bg}
 	}
 }
 
 // render draws the frame; dissolve (0…1) blanks a growing, scattered share of the cells.
 func (cv *canvas) render(dissolve float64) string {
 	var b strings.Builder
-	b.Grow(cv.w * cv.h * 4)
+	b.Grow(cv.w * cv.h * 6)
 	b.WriteString("\x1b[?2026h\x1b[H") // synchronized update: no tearing where supported
-	cur := -2
+	fg, bg := -2, -2
 	for y := range cv.h {
 		for x := range cv.w {
 			cl := cv.cells[y*cv.w+x]
 			if dissolve > 0 && noise(x*7919+y*104729, 3) < dissolve {
-				cl = cell{' ', -1}
+				cl = cell{' ', -1, -1}
 			}
-			if cl.color != cur {
-				if cl.color < 0 {
-					b.WriteString("\x1b[0m")
-				} else {
+			if cl.color != fg || cl.bg != bg {
+				b.WriteString("\x1b[0m")
+				if cl.color >= 0 {
 					b.WriteString("\x1b[38;5;" + strconv.Itoa(cl.color) + "m")
 				}
-				cur = cl.color
+				if cl.bg >= 0 {
+					b.WriteString("\x1b[48;5;" + strconv.Itoa(cl.bg) + "m")
+				}
+				fg, bg = cl.color, cl.bg
 			}
 			b.WriteRune(cl.ch)
 		}
 		if y < cv.h-1 {
-			b.WriteString("\r\n")
+			b.WriteString("\x1b[0m\r\n")
+			fg, bg = -2, -2
 		}
 	}
 	b.WriteString("\x1b[0m\x1b[?2026l")
 	return b.String()
 }
 
-var (
-	ramp      = []rune("░▒▒▓▓██")
-	oranges   = []int{94, 130, 166, 172, 173, 208, 209, 215, 216}
-	sideTones = []int{52, 52, 88, 94, 130}
-)
+// 3D Claude logo (same renderer as the macOS version): a flat star — 12 tapered rays of uneven
+// length around a round core — extruded to a thin slab and ray-cast with perspective. Each cell
+// holds two square pixels (▀ with foreground = top, background = bottom); each pixel finds where
+// its view ray enters the slab and is lit with diffuse + specular light from the upper left, with
+// a bevelled rim. Faces get Claude orange, the extruded edge darker burnt tones.
 
-// drawLogo draws the Claude starburst as a 3D token: yaw turns it around the vertical axis (it
-// narrows edge-on and darkens from behind), and a darker copy offset down-right gives it
-// thickness. Rows count double so the shape stays round.
-func drawLogo(cv *canvas, cx, cy, radius, spin, squashX, squashY, tilt, yaw float64) {
-	facing := math.Cos(yaw)
-	width := math.Max(0.08, math.Abs(facing))
-	thickness := math.Max(0.8, radius*0.11)
-	sideShift := thickness
-	if math.Abs(math.Sin(yaw)) > 0.15 {
-		sideShift = thickness * math.Sin(yaw)
+var rayLengths = []float64{1.0, 0.84, 0.95, 0.80, 0.99, 0.88, 0.83, 0.97, 0.81, 0.93, 0.86, 0.96}
+
+// starShape is positive inside the star outline, negative outside (roughly a distance).
+func starShape(x, y float64) float64 {
+	best := 0.2 - math.Hypot(x, y) // round core
+	n := float64(len(rayLengths))
+	k0 := int(math.Floor(math.Atan2(y, x) / (2 * math.Pi) * n))
+	for _, k := range []int{k0, k0 + 1} { // the two rays around this angle
+		i := ((k % len(rayLengths)) + len(rayLengths)) % len(rayLengths)
+		a := (float64(k) + 0.5) / n * 2 * math.Pi
+		along, across := x*math.Cos(a)+y*math.Sin(a), math.Abs(-x*math.Sin(a)+y*math.Cos(a))
+		l := rayLengths[i]
+		halfWidth := 0.1*(1-along/l) + 0.03 // wide at the root, tapering to the tip
+		best = math.Max(best, math.Min(halfWidth-across, math.Min(l-along, along)))
 	}
-	starburst(cv, cx+sideShift, cy+thickness*0.45, radius, spin, squashX*width, squashY, tilt, true, 1)
-	dim := 0.78 + 0.22*facing
-	if facing < 0 {
-		dim = 0.6
-	}
-	starburst(cv, cx, cy, radius, spin, squashX*width, squashY, tilt, false, dim)
+	return best
 }
 
-func starburst(cv *canvas, cx, cy, radius, spin, sx, sy, tilt float64, side bool, dim float64) {
-	const rays = 11.0
-	rx, ry := radius*sx, radius*sy*tilt/2
-	x0, x1 := max(0, int(cx-rx)-1), min(cv.w-1, int(cx+rx)+1)
-	y0, y1 := max(0, int(cy-ry)-1), min(cv.h-1, int(cy+ry)+1)
+type vec struct{ x, y, z float64 }
+
+func rotX(v vec, a float64) vec {
+	return vec{v.x, v.y*math.Cos(a) - v.z*math.Sin(a), v.y*math.Sin(a) + v.z*math.Cos(a)}
+}
+func rotY(v vec, a float64) vec {
+	return vec{v.x*math.Cos(a) + v.z*math.Sin(a), v.y, -v.x*math.Sin(a) + v.z*math.Cos(a)}
+}
+func rotZ(v vec, a float64) vec {
+	return vec{v.x*math.Cos(a) - v.y*math.Sin(a), v.x*math.Sin(a) + v.y*math.Cos(a), v.z}
+}
+func dot(a, b vec) float64 { return a.x*b.x + a.y*b.y + a.z*b.z }
+func norm(v vec) vec {
+	l := math.Sqrt(dot(v, v))
+	return vec{v.x / l, v.y / l, v.z / l}
+}
+
+// Dark → bright. Faces: Claude orange (the brand colour sits near 173/209); edge: burnt tones.
+var (
+	faceTones = []int{52, 88, 124, 131, 167, 173, 173, 209, 216, 223, 224, 230}
+	edgeTones = []int{52, 52, 88, 88, 124, 124, 131, 167}
+)
+
+// shadeLogo returns the colour of the logo at one pixel, or -1 when the ray misses. (px, py) are
+// logo units, y down. Rotation = yaw (vertical axis) · pitch (forward tilt) · spin (own plane).
+func shadeLogo(px, py, spin, yaw, pitch float64) int {
+	const camDist, half = 3.2, 0.07 // camera distance, slab half-thickness
+	toLocal := func(v vec) vec { return rotZ(rotX(rotY(v, -yaw), -pitch), -spin) }
+	toWorld := func(v vec) vec { return rotY(rotX(rotZ(v, spin), pitch), yaw) }
+	o := toLocal(vec{0, 0, -camDist})
+	d := toLocal(norm(vec{px, py, camDist}))
+	if math.Abs(d.z) < 1e-6 {
+		return -1
+	}
+	t0, t1 := (-half-o.z)/d.z, (half-o.z)/d.z
+	if t0 > t1 {
+		t0, t1 = t1, t0
+	}
+	outward := func(x, y float64) vec { // in-plane normal of the outline
+		const e = 0.004
+		gx := starShape(x+e, y) - starShape(x-e, y)
+		gy := starShape(x, y+e) - starShape(x, y-e)
+		return norm(vec{-gx, -gy, 0})
+	}
+	fx, fy := o.x+d.x*t0, o.y+d.y*t0
+	var normal vec
+	isFace := false
+	if inside := starShape(fx, fy); inside > 0 {
+		isFace = true
+		faceZ := 1.0
+		if d.z > 0 {
+			faceZ = -1
+		}
+		normal = vec{0, 0, faceZ}
+		const bevel = 0.035 // the rim rolls toward the edge, so light catches it
+		if inside < bevel {
+			k, side := inside/bevel, outward(fx, fy)
+			normal = norm(vec{side.x * (1 - k), side.y * (1 - k), faceZ * (0.35 + k)})
+		}
+	} else {
+		const steps = 14 // march through the slab looking for the side wall
+		hit := false
+		var hx, hy float64
+		for s := 1; s <= steps; s++ {
+			t := t0 + (t1-t0)*float64(s)/steps
+			hx, hy = o.x+d.x*t, o.y+d.y*t
+			if starShape(hx, hy) > 0 {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return -1
+		}
+		normal = outward(hx, hy)
+	}
+	n := toWorld(normal)
+	light := norm(vec{-0.55, -0.75, -1}) // upper left, in front
+	view := norm(vec{-px, -py, -camDist})
+	diffuse := math.Max(0, dot(n, light))
+	h := norm(vec{light.x + view.x, light.y + view.y, light.z + view.z})
+	spec := math.Pow(math.Max(0, dot(n, h)), 24)
+	tones, base := edgeTones, 0.15
+	if isFace {
+		tones, base = faceTones, 0.28
+	}
+	level := math.Max(0, math.Min(0.999, base+0.62*diffuse+0.55*spec))
+	return tones[int(level*float64(len(tones)))]
+}
+
+// drawLogo draws the 3D logo centred on cell (cx, cy); radius is the ray length in columns.
+func drawLogo(cv *canvas, cx, cy, radius, spin, yaw, pitch float64) {
+	if radius < 1 {
+		return
+	}
+	reach := radius * 1.15
+	x0, x1 := max(0, int(cx-reach)), min(cv.w-1, int(cx+reach)+1)
+	y0, y1 := max(0, int(cy-reach/2)), min(cv.h-1, int(cy+reach/2)+1)
 	for y := y0; y <= y1; y++ {
 		for x := x0; x <= x1; x++ {
-			dx := (float64(x) - cx) / sx
-			dy := (float64(y) - cy) * 2 / (sy * tilt)
-			r := math.Sqrt(dx*dx+dy*dy) / radius
-			if r > 1 {
-				continue
+			// Two square pixels per cell: cells are about twice as tall as wide.
+			px := (float64(x) + 0.5 - cx) / radius
+			top := shadeLogo(px, (float64(y)+0.25-cy)*2/radius, spin, yaw, pitch)
+			bottom := shadeLogo(px, (float64(y)+0.75-cy)*2/radius, spin, yaw, pitch)
+			switch {
+			case top >= 0 && bottom >= 0:
+				cv.setBg(x, y, '▀', top, bottom)
+			case top >= 0:
+				cv.set(x, y, '▀', top)
+			case bottom >= 0:
+				cv.set(x, y, '▄', bottom)
 			}
-			f := (math.Atan2(dy, dx) + spin) * rays / (2 * math.Pi)
-			f -= math.Floor(f)
-			angular := math.Min(f, 1-f)
-			halfWidth := 0.5*math.Pow(1-r, 0.9) + 0.03
-			if r >= 0.3 && angular >= halfWidth {
-				continue
-			}
-			if side {
-				s := math.Max(0, math.Min(0.999, 1-r*0.6))
-				ch := '▓'
-				if s > 0.5 {
-					ch = '█'
-				}
-				cv.set(x, y, ch, sideTones[int(s*float64(len(sideTones)))])
-				continue
-			}
-			light := 0.65 - 0.35*(dx+dy)/(radius*1.4)
-			ridge := 1.0
-			if r >= 0.3 {
-				ridge = 1 - angular/math.Max(halfWidth, 0.001)
-			}
-			bright := math.Max(0, math.Min(0.999, (1.05-r*0.55)*light*(0.55+0.45*ridge)*dim))
-			cv.set(x, y, ramp[int(bright*float64(len(ramp)))], oranges[int(bright*float64(len(oranges)))])
 		}
 	}
 }
@@ -301,17 +382,27 @@ func playIntro() {
 	letters, markW, markH := wordmarkLetters(w)
 	left, top := (w-markW)/2, (h-markH)/2+1
 	parked := top >= 7 // room for the small logo above the letters
-	bigRadius := math.Min(9, float64(h)*0.42)
+	bigRadius := math.Min(float64(w)*0.2, float64(h)*0.75)
 	tagline := []rune("coding agent · Claude · OpenAI · Gemini · OpenRouter · any API")
 	footer := []rune("v" + strings.TrimPrefix(version, "v") + " · any key to skip")
 	out("\x1b[?1049h\x1b[?25l")
 	defer out("\x1b[?25h\x1b[?1049l")
 	keyPressed() // drop anything typed before the intro started
+	// ctrl-c ends the intro and restores the screen instead of killing the process mid-animation.
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
+	defer signal.Stop(interrupt)
 	start := time.Now()
 
 	for {
 		t := time.Since(start).Seconds()
-		if t > fadeEnd || keyPressed() {
+		interrupted := false
+		select {
+		case <-interrupt:
+			interrupted = true
+		default:
+		}
+		if t > fadeEnd || interrupted || keyPressed() {
 			break
 		}
 		cv.clear()
@@ -321,7 +412,7 @@ func playIntro() {
 		if t < warpEnd {
 			p := easeOutCubic(t / warpEnd)
 			if r := 0.5 + (bigRadius-0.5)*p; r >= 1 {
-				drawLogo(cv, cx, cy, r, t*3, 1, 1, 1, (1-p)*6*math.Pi)
+				drawLogo(cv, cx, cy, r, t*3, (1-p)*6*math.Pi, 0.35)
 			}
 		} else {
 			drawBurst(cv, t, cx, cy)
@@ -332,7 +423,7 @@ func playIntro() {
 				toY, toR = float64(top)-4, 5
 			}
 			if r := (bigRadius + (toR-bigRadius)*p) * pulse; r >= 1 {
-				drawLogo(cv, cx, cy+(toY-cy)*p, r, t*2, 1, 1, 1, math.Sin(t*2.2)*0.7*p)
+				drawLogo(cv, cx, cy+(toY-cy)*p, r, t*2, math.Sin(t*2.2)*0.7*p, 0.35)
 			}
 		}
 
