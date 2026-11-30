@@ -7,7 +7,7 @@ import Foundation
 let claudelineVersion = "1.3.3"
 
 enum Updater {
-    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/claudeline")
+    static let dir = claudelineConfigDir
     static let state = dir.appendingPathComponent("update.json")
     static let log = dir.appendingPathComponent("update.log")
     static let lock = dir.appendingPathComponent("update.lock")

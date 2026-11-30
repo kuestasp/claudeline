@@ -195,3 +195,128 @@ func TestVersionNewer(t *testing.T) {
 		}
 	}
 }
+
+// A gateway that blocks the client: /doctor must show its status and message, not a generic failure.
+func TestDoctorReportsProviderBlock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(403)
+		fmt.Fprint(w, `{"error":{"message":"client not allowed: only Codex, Cursor, OpenCode"}}`)
+	}))
+	defer srv.Close()
+	t.Setenv("CLAUDELINE_OPENAI_BASE_URL", srv.URL)
+	t.Setenv("OPENAI_API_KEY", "test")
+	line := doctorCheck(context.Background(), pOpenAI, "gpt-test")
+	if line.ok || !strings.Contains(line.detail, "HTTP 403") || !strings.Contains(line.detail, "only Codex, Cursor, OpenCode") {
+		t.Fatalf("got %+v", line)
+	}
+}
+
+func TestDoctorReportsUnresolvableHost(t *testing.T) {
+	t.Setenv("CLAUDELINE_OPENAI_BASE_URL", "https://doctor-test.invalid/v1")
+	t.Setenv("OPENAI_API_KEY", "test")
+	line := doctorCheck(context.Background(), pOpenAI, "gpt-test")
+	if line.ok || !strings.HasPrefix(line.detail, "dns doctor-test.invalid") {
+		t.Fatalf("got %+v", line)
+	}
+}
+
+// /chat/completions refused with a pointer to the Responses API: the agent retries there, with the
+// system prompt as instructions and tool results as function_call_output items, and reads usage.
+func TestChatAgentFallsBackToResponsesAPI(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "r.txt")
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"error":{"message":"This model is only supported in v1/responses"}}`)
+			return
+		}
+		var body map[string]any
+		data, _ := io.ReadAll(r.Body)
+		json.Unmarshal(data, &body)
+		bodies = append(bodies, body)
+		send := func(v any) { b, _ := json.Marshal(v); fmt.Fprintf(w, "data: %s\n\n", b) }
+		if len(bodies) == 1 {
+			args, _ := json.Marshal(map[string]string{"path": target, "content": "ok\n"})
+			send(map[string]any{"type": "response.output_item.done", "item": map[string]any{"type": "function_call", "call_id": "fc1", "name": "write_file", "arguments": string(args)}})
+		} else {
+			send(map[string]any{"type": "response.output_text.delta", "delta": "done"})
+			send(map[string]any{"type": "response.completed", "response": map[string]any{"usage": map[string]any{"input_tokens": 1200, "output_tokens": 34, "total_tokens": 1234}}})
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("CLAUDELINE_OPENAI_BASE_URL", srv.URL)
+	t.Setenv("OPENAI_API_KEY", "test")
+	a := newChatAgent(pOpenAI, "codex-test", newToolRunner(true, nil))
+	a.send(context.Background(), "make it")
+	if data, _ := os.ReadFile(target); string(data) != "ok\n" {
+		t.Fatalf("tool call from /responses didn't run: %q", data)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 /responses requests, got %d", len(bodies))
+	}
+	if ins, _ := bodies[0]["instructions"].(string); !strings.Contains(ins, "coding agent") {
+		t.Fatalf("system prompt not sent as instructions: %v", bodies[0]["instructions"])
+	}
+	for _, item := range bodies[0]["input"].([]any) {
+		if item.(map[string]any)["role"] == "system" {
+			t.Fatal("system message sent as an input item")
+		}
+	}
+	input := bodies[1]["input"].([]any)
+	if last := input[len(input)-1].(map[string]any); last["type"] != "function_call_output" || last["call_id"] != "fc1" {
+		t.Fatalf("tool result not sent back as function_call_output: %v", last)
+	}
+	if a.ContextTokens != 1234 {
+		t.Fatalf("ContextTokens = %d, want 1234 from the usage block", a.ContextTokens)
+	}
+}
+
+func TestAgentsScaffold(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) {
+		os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
+		os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644)
+	}
+	write("Package.swift", "")
+	write("Sources/a/main.swift", "")
+	write("windows/go.mod", "module x\n")
+	write("web/package.json", `{"scripts":{"build":"tsc","test":"vitest"}}`)
+	write("web/pnpm-lock.yaml", "")
+	write("Makefile", "VERSION := 1\n.PHONY: test\nbuild: deps\n\tgo build\ntest:\n\tgo test\n")
+	write("node_modules/x/package.json", "{}")
+	want := "# AGENTS.md\n\n## Build and test\n\n" +
+		"- `Package.swift`\n  - `swift build`\n" +
+		"- `Makefile`\n  - `make build`\n  - `make test`\n" +
+		"- `web/package.json`\n  - `cd web && pnpm install`\n  - `cd web && pnpm run build`\n  - `cd web && pnpm test`\n" +
+		"- `windows/go.mod`\n  - `cd windows && go build ./...`\n  - `cd windows && go vet ./...`\n  - `cd windows && go test ./...`\n" +
+		"\n## Layout\n\n- `Sources/`\n- `web/`\n- `windows/`\n\n## Notes\n\n"
+	if got := agentsScaffold(dir); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+
+// CLAUDELINE_CONFIG_DIR must win over the home directory, or a test run rewrites the user's real config.
+func TestConfigDirOverride(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDELINE_CONFIG_DIR", dir)
+	if got := configDir(); got != dir {
+		t.Fatalf("configDir() = %q, want %q", got, dir)
+	}
+	cfg := loadConfig()
+	cfg.Provider = "openai"
+	cfg.save()
+	if err := saveCustomProviders([]CustomProviderConfig{{ID: "t", Title: "t", BaseURL: "https://example.invalid/v1"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"config.json", "providers.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("%s not written to the override dir: %v", name, err)
+		}
+	}
+	if loadConfig().Provider != "openai" {
+		t.Fatal("config not read back from the override dir")
+	}
+}

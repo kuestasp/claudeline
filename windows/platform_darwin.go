@@ -42,6 +42,10 @@ func keyPressed() bool {
 }
 
 func configDir() string {
+	// Same override as the Swift build, so tests never touch the user's real config.
+	if d := os.Getenv("CLAUDELINE_CONFIG_DIR"); d != "" {
+		return d
+	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".config", "claudeline-go")
 }

@@ -7,8 +7,7 @@ struct AgentConfig: Codable {
     var models: [String: String] = [:]      // last model per provider
     var projects: [SavedProject] = []
 
-    static let url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/claudeline/config.json")
+    static let url = claudelineConfigDir.appendingPathComponent("config.json")
 
     init() {}
 

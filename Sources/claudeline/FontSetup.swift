@@ -9,11 +9,9 @@ enum FontSetup {
     static let styles = ["Regular", "Bold", "Italic", "BoldItalic"]
     static let base = "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/Meslo/S"
     static let userFonts = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Fonts")
-    static let marker = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/claudeline/font-setup")
+    static let marker = claudelineConfigDir.appendingPathComponent("font-setup")
     /// Touched when the download fails, so an offline machine retries once a day instead of on every start.
-    static let failedMarker = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/claudeline/font-setup-failed")
+    static let failedMarker = claudelineConfigDir.appendingPathComponent("font-setup-failed")
 
     static var recentlyFailed: Bool {
         guard let modified = (try? FileManager.default.attributesOfItem(atPath: failedMarker.path))?[.modificationDate] as? Date else { return false }

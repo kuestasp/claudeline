@@ -78,8 +78,7 @@ struct CustomProviderConfig: Codable {
 }
 
 enum CustomProviders {
-    static let url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/claudeline/providers.json")
+    static let url = claudelineConfigDir.appendingPathComponent("providers.json")
 
     static func load() -> [CustomProviderConfig] {
         guard let data = try? Data(contentsOf: url) else { return [] }

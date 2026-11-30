@@ -4,6 +4,15 @@ import Foundation
 
 let agentsFileName = "AGENTS.md"
 
+/// Where claudeline keeps config.json, providers.json and the rest. CLAUDELINE_CONFIG_DIR overrides it:
+/// homeDirectoryForCurrentUser ignores $HOME, so without this a test run writes the user's real config.
+let claudelineConfigDir: URL = {
+    if let dir = ProcessInfo.processInfo.environment["CLAUDELINE_CONFIG_DIR"], !dir.isEmpty {
+        return URL(fileURLWithPath: dir, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/claudeline")
+}()
+
 private func readInstructionFile(_ name: String) -> String? {
     let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(name)
     guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
@@ -26,8 +35,7 @@ func projectContextPrompt(includeClaudeMd: Bool) -> String? {
 }
 
 /// The user's own system prompt, sent to every provider: ~/.config/claudeline/SYSTEM.md.
-let userSystemPromptURL = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent(".config/claudeline/SYSTEM.md")
+let userSystemPromptURL = claudelineConfigDir.appendingPathComponent("SYSTEM.md")
 
 func userSystemPrompt() -> String? {
     guard let text = try? String(contentsOf: userSystemPromptURL, encoding: .utf8) else { return nil }

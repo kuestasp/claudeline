@@ -8,8 +8,7 @@ import Foundation
 // claudeline must sign in with their own Claude account. It doesn't inherit the machine's
 // `claude` login, and it ignores ~/.claude/settings.json (proxies, model remaps, hooks).
 
-let claudelineClaudeDir = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent(".config/claudeline/claude")
+let claudelineClaudeDir = claudelineConfigDir.appendingPathComponent("claude")
 
 /// Environment for every `claude` process claudeline starts.
 func claudeEnvironment() -> [String: String] {
