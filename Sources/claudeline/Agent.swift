@@ -85,6 +85,12 @@ final class ChatAgent {
             "model": model, "messages": messages, "tools": toolSchemas, "stream": true,
         ] as [String: Any])
 
+        // Some models answer only after a long silent think; say so instead of looking frozen.
+        print(c("  ⋯ waiting for \(provider.title) · ctrl-c stops", "90"), terminator: "")
+        fflush(stdout)
+        var waiting = true
+        func clearWaiting() { if waiting { print("\r\u{1B}[2K", terminator: ""); waiting = false } }
+        defer { clearWaiting() }
         let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code != 200 {
@@ -96,6 +102,7 @@ final class ChatAgent {
         var reply = Reply()
         var calls: [Int: ToolCall] = [:]
         var midLine = false
+        var thinking = false   // currently printing dimmed reasoning
         for try await line in bytes.lines {
             guard line.hasPrefix("data:") else { continue }
             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
@@ -107,7 +114,18 @@ final class ChatAgent {
             guard let choice = (obj["choices"] as? [[String: Any]])?.first,
                   let delta = choice["delta"] as? [String: Any] else { continue }
 
+            // Reasoning models (GLM, Kimi, DeepSeek) stream their thinking first, sometimes for a minute;
+            // show it dimmed so a long think doesn't look like a hang. It isn't sent back as context.
+            if let think = (delta["reasoning_content"] ?? delta["reasoning"]) as? String, !think.isEmpty {
+                clearWaiting()
+                if !thinking { print(c("  ✻ thinking ", "2;3"), terminator: ""); thinking = true }
+                print("\u{1B}[2;3m\(think.replacingOccurrences(of: "\n", with: " "))\u{1B}[0m", terminator: "")
+                fflush(stdout)
+                midLine = true
+            }
             if let text = delta["content"] as? String, !text.isEmpty {
+                clearWaiting()
+                if thinking { print("\n"); thinking = false }
                 print(text, terminator: "")
                 fflush(stdout)
                 reply.text += text

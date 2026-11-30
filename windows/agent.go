@@ -104,6 +104,16 @@ func (a *ChatAgent) stream(ctx context.Context, key string) (string, []toolCall,
 		req.Header.Set("HTTP-Referer", "https://github.com/kuestasp/claudeline")
 		req.Header.Set("X-Title", "claudeline")
 	}
+	// Some models answer only after a long silent think; say so instead of looking frozen.
+	out(c("  ⋯ waiting for "+a.Provider.Title+" · ctrl-c stops", "90"))
+	waiting := true
+	clearWaiting := func() {
+		if waiting {
+			out("\r\x1b[2K")
+			waiting = false
+		}
+	}
+	defer clearWaiting()
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", nil, err
@@ -117,6 +127,7 @@ func (a *ChatAgent) stream(ctx context.Context, key string) (string, []toolCall,
 	var text strings.Builder
 	calls := map[int]*toolCall{}
 	midLine := false
+	thinking := false // currently printing dimmed reasoning
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	for sc.Scan() {
@@ -132,8 +143,10 @@ func (a *ChatAgent) stream(ctx context.Context, key string) (string, []toolCall,
 			Error   *struct{ Message string } `json:"error"`
 			Choices []struct {
 				Delta struct {
-					Content   string `json:"content"`
-					ToolCalls []struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
+					ToolCalls        []struct {
 						Index    *int   `json:"index"`
 						ID       string `json:"id"`
 						Function struct {
@@ -154,7 +167,23 @@ func (a *ChatAgent) stream(ctx context.Context, key string) (string, []toolCall,
 			continue
 		}
 		d := ev.Choices[0].Delta
+		// Reasoning models (GLM, Kimi, DeepSeek) stream their thinking first, sometimes for a minute;
+		// show it dimmed so a long think doesn't look like a hang. It isn't sent back as context.
+		if think := d.ReasoningContent + d.Reasoning; think != "" {
+			clearWaiting()
+			if !thinking {
+				out(c("  ✻ thinking ", "2;3"))
+				thinking = true
+			}
+			out("\x1b[2;3m" + strings.ReplaceAll(think, "\n", " ") + "\x1b[0m")
+			midLine = true
+		}
 		if d.Content != "" {
+			clearWaiting()
+			if thinking {
+				out("\n\n")
+				thinking = false
+			}
 			out(d.Content)
 			text.WriteString(d.Content)
 			midLine = !strings.HasSuffix(d.Content, "\n")
