@@ -105,6 +105,7 @@ final class Repl {
     }
 
     func run() async {
+        FontSetup.ensure()
         playIntro()
         banner()
         guard await requireLogin() else { return }

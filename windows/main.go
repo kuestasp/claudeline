@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -30,6 +31,7 @@ func usageText() string {
                                add an OpenAI-compatible API on this PC (key prompted, or read from stdin)
   claudeline provider list | remove <name>
   claudeline init pwsh         PowerShell prompt + cc command (the installer offers to add it)
+  claudeline font              install the icon font and set it in Windows Terminal (also done on first start)
 
   CLAUDELINE_NO_INTRO=1        skip the intro animation
   CLAUDELINE_ASCII=1           prompt without Nerd Font glyphs
@@ -111,6 +113,9 @@ func main() {
 		}
 		okFlag, _ := flagValue(args, "--ok")
 		fmt.Print(buildPrompt(dir, !strings.EqualFold(okFlag, "false")))
+	case "font":
+		os.Remove(filepath.Join(configDir(), "font-setup"))
+		ensureFont()
 	case "refresh":
 		refreshStatus()
 		os.Remove(statusCachePath() + ".lock")

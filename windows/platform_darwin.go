@@ -113,3 +113,6 @@ func secretDelete(account string) {
 }
 
 const secretStoreName = "a private file (test build)"
+
+// ensureFont: the macOS app sets up its font itself (Swift version); nothing to do in this test build.
+func ensureFont() {}

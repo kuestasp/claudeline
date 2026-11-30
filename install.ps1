@@ -60,6 +60,16 @@ if ($systemFont -or (Test-Path (Join-Path $fontDir 'MesloLGSNerdFont-Regular.ttf
       Invoke-WebRequest -Uri "$fontBase/$file" -OutFile $target -UseBasicParsing
       New-ItemProperty -Path $fontKey -Name "MesloLGS Nerd Font $($styles[$style]) (TrueType)" -Value $target -PropertyType String -Force | Out-Null
     }
+    # Load the font right away so already-open apps (Windows Terminal) can use it without signing out.
+    try {
+      Add-Type -Namespace Claudeline -Name Fonts -MemberDefinition @'
+[DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern int AddFontResource(string file);
+[DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+'@
+      foreach ($style in $styles.Keys) { [Claudeline.Fonts]::AddFontResource((Join-Path $fontDir "MesloLGSNerdFont-$style.ttf")) | Out-Null }
+      $r = [IntPtr]::Zero
+      [Claudeline.Fonts]::SendMessageTimeout([IntPtr]0xffff, 0x001D, [IntPtr]::Zero, [IntPtr]::Zero, 2, 1000, [ref]$r) | Out-Null
+    } catch { }
     Write-Host '  installed for your user'
   } catch {
     Write-Host "  couldn't install the font ($($_.Exception.Message)). claudeline still works; set CLAUDELINE_ASCII=1 for a prompt without icons." -ForegroundColor Yellow

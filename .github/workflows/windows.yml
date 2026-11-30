@@ -39,6 +39,12 @@ jobs:
           ./claudeline-windows-amd64.exe provider remove ci-test
           $list = ./claudeline-windows-amd64.exe provider list | Out-String
           if ($list -match 'ci-test') { throw 'remove failed' }
+          # Font setup from the exe itself (people who installed before the installer did it)
+          ./claudeline-windows-amd64.exe font
+          $font = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\MesloLGSNerdFont-Regular.ttf'
+          if (-not (Test-Path $font)) { throw 'claudeline font did not install the font' }
+          $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
+          if (-not $reg.'MesloLGS Nerd Font Regular (TrueType)') { throw 'font not registered' }
       - uses: actions/upload-artifact@v4
         with:
           name: claudeline-windows
