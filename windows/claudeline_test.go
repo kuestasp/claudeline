@@ -1058,3 +1058,37 @@ func TestTokenColorThresholds(t *testing.T) {
 		}
 	}
 }
+
+// The real block message from a gateway that switched off chat completions: the custom provider
+// must fall back to /responses and remember it, so the next session skips the failing probe.
+func TestCustomProviderSwitchesToResponsesOnChineseBlockMessage(t *testing.T) {
+	t.Setenv("CLAUDELINE_CONFIG_DIR", t.TempDir())
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"error":{"message":"本站已停用 /v1/chat/completions，请改用 /v1/responses","type":"invalid_request_error"}}`)
+			return
+		}
+		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
+	}))
+	defer srv.Close()
+	if err := saveCustomProviders([]CustomProviderConfig{{ID: "gw", Title: "gw", BaseURL: srv.URL + "/v1", Models: []string{"m"}}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDELINE_GW_BASE_URL", srv.URL+"/v1")
+	if err := secretSave("gw", "test"); err != nil {
+		t.Skipf("no secret store here: %v", err)
+	}
+	defer secretDelete("gw")
+	p, _ := findProvider("gw")
+	a := newChatAgent(p, "m", newToolRunner(true, nil))
+	a.send(context.Background(), "hi")
+	if len(paths) != 2 || !strings.HasSuffix(paths[1], "/responses") {
+		t.Fatalf("requests: %v", paths)
+	}
+	if got := loadCustomProviders()[0].API; got != "responses" {
+		t.Fatalf("api saved as %q, want responses", got)
+	}
+}
