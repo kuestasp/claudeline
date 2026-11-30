@@ -251,5 +251,6 @@ case "init": cmdInit(args.count > 1 ? args[1] : "zsh")
 case "update":
     exit(runInteractive("/bin/zsh", ["-c", "curl -fsSL https://raw.githubusercontent.com/kuestasp/claudeline/main/get.sh | zsh"]))
 case "-h", "--help", "help": print(help)
+case "--version", "version": print("claudeline \(claudelineVersion) (macOS)")
 default: print(help); exit(2)
 }

@@ -106,6 +106,7 @@ final class Repl {
 
     func run() async {
         FontSetup.ensure()
+        Updater.run()
         playIntro()
         banner()
         guard await requireLogin() else { return }
@@ -534,6 +535,10 @@ final class Repl {
         let claudeNotes = ["opus": "Claude Opus (latest) · most capable", "sonnet": "Claude Sonnet (latest) · fast + smart",
                            "haiku": "Claude Haiku (latest) · fastest", "opusplan": "Opus plans, Sonnet codes"]
         print(c("  loading models…", "90"))
+        // Keys pressed while loading (arrows) shouldn't be echoed as ^[[A onto the screen.
+        var savedTTY = termios()
+        let ttyOK = tcgetattr(STDIN_FILENO, &savedTTY) == 0
+        if ttyOK { var quiet = savedTTY; quiet.c_lflag &= ~tcflag_t(ECHO | ICANON); tcsetattr(STDIN_FILENO, TCSANOW, &quiet) }
         for p in Provider.allCases {
             guard isConnected(p) else {
                 entries.append(Entry(provider: p, model: nil, label: c("○ \(padRight(p.rawValue, 11)) sign in to use \(p.title) models", "90")))
@@ -549,6 +554,10 @@ final class Repl {
             } catch {
                 entries.append(Entry(provider: p, model: nil, label: c("✗ \(padRight(p.rawValue, 11)) \(error)", "31")))
             }
+        }
+        if ttyOK {
+            tcsetattr(STDIN_FILENO, TCSANOW, &savedTTY)
+            tcflush(STDIN_FILENO, TCIFLUSH)   // drop keys typed while waiting
         }
         let initial = entries.firstIndex { $0.provider == provider && $0.model == model } ?? 0
         guard let i = pickList(title: "Models", rows: entries.map(\.label),

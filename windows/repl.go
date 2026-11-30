@@ -92,6 +92,7 @@ func (r *Repl) rebuild(keepHistory bool) {
 
 func (r *Repl) run() {
 	ensureFont()
+	autoUpdate()
 	playIntro()
 	r.banner()
 	if !r.requireLogin() {

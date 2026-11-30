@@ -183,3 +183,15 @@ func TestConnectCustomEndpointDetectsModels(t *testing.T) {
 		t.Fatal("key not stored")
 	}
 }
+
+func TestVersionNewer(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{{"v1.3.0", "1.2.0", true}, {"v1.2.0", "1.2.0", false}, {"v1.10.0", "1.9.9", true}, {"v1.2", "1.2.1", false}}
+	for _, tc := range cases {
+		if got := versionNewer(tc.a, tc.b); got != tc.want {
+			t.Errorf("versionNewer(%s, %s) = %v", tc.a, tc.b, got)
+		}
+	}
+}
