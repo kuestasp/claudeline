@@ -41,6 +41,57 @@ if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
   Write-Host '        (OpenAI, Gemini, OpenRouter and your own APIs work without it)'
 }
 
+Step 'Font (MesloLGS Nerd Font, for the prompt icons)'
+# Per-user install, no admin needed: copy into the user font folder and register it.
+$fontBase = 'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/Meslo/S'
+$fontDir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
+$fontKey = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
+$styles = @{ 'Regular' = 'Regular'; 'Bold' = 'Bold'; 'Italic' = 'Italic'; 'BoldItalic' = 'Bold Italic' }
+$systemFont = Test-Path (Join-Path $env:WINDIR 'Fonts\MesloLGSNerdFont-Regular.ttf')
+if ($systemFont -or (Test-Path (Join-Path $fontDir 'MesloLGSNerdFont-Regular.ttf'))) {
+  Write-Host '  already installed'
+} else {
+  try {
+    New-Item -ItemType Directory -Force -Path $fontDir | Out-Null
+    if (-not (Test-Path $fontKey)) { New-Item -Path $fontKey -Force | Out-Null }
+    foreach ($style in $styles.Keys) {
+      $file = "MesloLGSNerdFont-$style.ttf"
+      $target = Join-Path $fontDir $file
+      Invoke-WebRequest -Uri "$fontBase/$file" -OutFile $target -UseBasicParsing
+      New-ItemProperty -Path $fontKey -Name "MesloLGS Nerd Font $($styles[$style]) (TrueType)" -Value $target -PropertyType String -Force | Out-Null
+    }
+    Write-Host '  installed for your user'
+  } catch {
+    Write-Host "  couldn't install the font ($($_.Exception.Message)). claudeline still works; set CLAUDELINE_ASCII=1 for a prompt without icons." -ForegroundColor Yellow
+  }
+}
+
+# Windows Terminal: make the font the default for all profiles (a backup of settings.json is kept).
+$wtSettings = @(
+  (Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'),
+  (Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json'),
+  (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows Terminal\settings.json')
+) | Where-Object { Test-Path $_ }
+foreach ($path in $wtSettings) {
+  try {
+    $raw = Get-Content $path -Raw
+    if ($raw -match 'MesloLGS Nerd Font') { Write-Host '  Windows Terminal already uses it'; continue }
+    $json = $raw | ConvertFrom-Json
+    if (-not $json.profiles) { $json | Add-Member -NotePropertyName profiles -NotePropertyValue ([pscustomobject]@{}) }
+    if ($json.profiles -is [array]) { throw 'old settings format' }
+    if (-not $json.profiles.defaults) { $json.profiles | Add-Member -NotePropertyName defaults -NotePropertyValue ([pscustomobject]@{}) }
+    $json.profiles.defaults | Add-Member -NotePropertyName font -NotePropertyValue ([pscustomobject]@{ face = 'MesloLGS Nerd Font' }) -Force
+    Copy-Item $path "$path.claudeline-backup" -Force
+    [IO.File]::WriteAllText($path, ($json | ConvertTo-Json -Depth 64), (New-Object Text.UTF8Encoding $false))
+    Write-Host '  Windows Terminal now uses MesloLGS Nerd Font (backup: settings.json.claudeline-backup)'
+  } catch {
+    Write-Host '  Windows Terminal: set the font by hand — Settings → Defaults → Appearance → Font face → MesloLGS Nerd Font' -ForegroundColor Yellow
+  }
+}
+if (-not $wtSettings) {
+  Write-Host '  Tip: Windows Terminal (Microsoft Store) shows the prompt best; set its font to MesloLGS Nerd Font.'
+}
+
 Step 'PowerShell prompt (optional)'
 $hook = 'claudeline init pwsh | Out-String | Invoke-Expression'
 $profilePath = $PROFILE.CurrentUserCurrentHost
@@ -49,13 +100,13 @@ if ($hasHook) {
   Write-Host '  already installed'
 } else {
   Write-Host '  Oh My Posh–style prompt with your Claude plan usage, plus a "cc" command to pick a project.'
-  Write-Host '  It needs a Nerd Font in your terminal (e.g. "MesloLGS Nerd Font": https://www.nerdfonts.com).'
-  $answer = Read-Host '  Add it to your PowerShell profile? [y/N]'
+  Write-Host '  It uses the MesloLGS Nerd Font installed above (open a new terminal to see the icons).'
+  $answer = if ($env:CLAUDELINE_NONINTERACTIVE -eq '1') { 'n' } else { Read-Host '  Add it to your PowerShell profile? [y/N]' }
   if ($answer -match '^[yY]') {
     New-Item -ItemType Directory -Force -Path (Split-Path $profilePath) | Out-Null
     Add-Content -Path $profilePath -Value "`n# claudeline prompt + cc project picker`n$hook"
     # Windows PowerShell blocks profile scripts under the default "Restricted" policy.
-    if ((Get-ExecutionPolicy -Scope CurrentUser) -in 'Undefined', 'Restricted' -and (Get-ExecutionPolicy) -eq 'Restricted') {
+    if (((Get-ExecutionPolicy -Scope CurrentUser) -in @('Undefined', 'Restricted')) -and ((Get-ExecutionPolicy) -eq 'Restricted')) {
       Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force
       Write-Host '  set execution policy for your user to RemoteSigned so the profile can load'
     }

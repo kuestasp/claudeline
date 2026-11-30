@@ -10,7 +10,7 @@ Paste this into **PowerShell** (Windows 10/11, Windows Terminal recommended):
 irm https://raw.githubusercontent.com/kuestasp/claudeline/main/install.ps1 | iex
 ```
 
-It downloads `claudeline.exe` from the latest release into `%LOCALAPPDATA%\Programs\claudeline`, adds it to your PATH, and asks before adding the prompt to your PowerShell profile. Run it again (or `claudeline update`) to update.
+It downloads `claudeline.exe` from the latest release into `%LOCALAPPDATA%\Programs\claudeline`, adds it to your PATH, installs the **MesloLGS Nerd Font** for your user and sets it as the Windows Terminal font (keeping a backup of its settings), then asks before adding the prompt to your PowerShell profile. No admin rights needed. Run it again (or `claudeline update`) to update.
 
 - Keys are stored in **Windows Credential Manager**. Settings live in `%APPDATA%\claudeline`.
 - `/projects` opens the Windows folder picker. The agent's shell tool runs **PowerShell**.
@@ -19,7 +19,7 @@ It downloads `claudeline.exe` from the latest release into `%LOCALAPPDATA%\Progr
 
 ## Install on macOS
 
-Requirements: macOS 13+, Xcode Command Line Tools (`xcode-select --install`), Claude Code for the Claude provider (`curl -fsSL https://claude.ai/install.sh | bash`), optionally Homebrew for the Nerd Font.
+Requirements: macOS 13+ and Xcode Command Line Tools (`xcode-select --install`). Claude Code is needed only for the Claude provider (`curl -fsSL https://claude.ai/install.sh | bash`).
 
 Paste this into Terminal:
 
@@ -34,9 +34,22 @@ git clone https://github.com/kuestasp/claudeline.git
 cd claudeline && ./install.sh
 ```
 
-The installer builds from source, installs `claudeline` to `~/.local/bin`, installs the MesloLGS Nerd Font, and asks before changing your shell prompt. Run the same command again to update.
+The installer builds from source, installs `claudeline` to `~/.local/bin`, downloads the **MesloLGS Nerd Font** into `~/Library/Fonts` and switches Terminal.app's profiles to it, then asks before changing your shell prompt. Run the same command again to update.
 
 Linux isn't supported.
+
+## What you need
+
+| | Windows | macOS |
+|---|---|---|
+| System | Windows 10 (1809+) or 11 | macOS 13+ |
+| Terminal | Windows Terminal (recommended) or PowerShell | Terminal.app, iTerm2, … |
+| Build tools | none (ready-made .exe) | Xcode Command Line Tools |
+| Font | installed automatically | installed automatically |
+| Claude provider | Claude Code + your Claude Pro/Max login | same |
+| Other providers | an API key (`/connect`) | same |
+
+**Fonts:** the prompt and the intro use icons from [Nerd Fonts](https://www.nerdfonts.com) (MesloLGS, v3.5.1, downloaded from the official project). If your terminal still shows boxes, pick "MesloLGS Nerd Font" in its font settings and open a new window — or set `CLAUDELINE_ASCII=1` for a prompt without icons.
 
 ## Use
 

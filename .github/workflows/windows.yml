@@ -2,7 +2,7 @@ name: windows
 
 on:
   push:
-    paths: ["windows/**", ".github/workflows/windows.yml"]
+    paths: ["windows/**", "install.ps1", ".github/workflows/windows.yml"]
   workflow_dispatch:
 
 jobs:
@@ -43,3 +43,38 @@ jobs:
         with:
           name: claudeline-windows
           path: windows/claudeline-windows-*.exe
+
+  installer:
+    # Runs install.ps1 exactly as users do (latest release, font, PATH) on a clean Windows machine.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run install.ps1
+        shell: pwsh
+        env:
+          CLAUDELINE_NONINTERACTIVE: "1"
+        run: ./install.ps1
+      - name: Check the result
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\claudeline\claudeline.exe'
+          if (-not (Test-Path $exe)) { throw 'claudeline.exe not installed' }
+          & $exe --version
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($userPath -split ';') -notcontains (Split-Path $exe)) { throw 'not on PATH' }
+          $font = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\MesloLGSNerdFont-Regular.ttf'
+          if (-not (Test-Path $font)) { throw 'font not installed' }
+          $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
+          if (-not $reg.'MesloLGS Nerd Font Regular (TrueType)') { throw 'font not registered' }
+          Write-Host 'installer OK'
+      - name: Installer runs a second time (update path)
+        shell: pwsh
+        env:
+          CLAUDELINE_NONINTERACTIVE: "1"
+        run: ./install.ps1
+      - name: Windows PowerShell 5.1 can parse the installer
+        shell: powershell
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./install.ps1), [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { Write-Host $_ }; throw 'parse errors' }

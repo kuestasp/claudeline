@@ -27,15 +27,29 @@ step "Installing to $BIN_DIR"
 mkdir -p "$BIN_DIR"
 install -m 755 "$SRC/.build/release/claudeline" "$BIN_DIR/claudeline"
 
-step "Installing Nerd Font"
-if command -v brew >/dev/null; then
-  if brew list --cask font-meslo-lg-nerd-font >/dev/null 2>&1; then
-    echo "  already installed"
-  else
-    brew install --cask font-meslo-lg-nerd-font
-  fi
+step "Font (MesloLGS Nerd Font, for the prompt icons)"
+# Downloaded straight from the Nerd Fonts project (pinned release), no Homebrew needed.
+FONT_BASE="https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/Meslo/S"
+FONT_DIR="$HOME/Library/Fonts"
+if [[ -f "$FONT_DIR/MesloLGSNerdFont-Regular.ttf" || -f "/Library/Fonts/MesloLGSNerdFont-Regular.ttf" ]]; then
+  echo "  already installed"
 else
-  echo "  Homebrew not found — install a Nerd Font from https://www.nerdfonts.com, or set CLAUDELINE_ASCII=1"
+  mkdir -p "$FONT_DIR"
+  for style in Regular Bold Italic BoldItalic; do
+    curl -fsSL "$FONT_BASE/MesloLGSNerdFont-$style.ttf" -o "$FONT_DIR/MesloLGSNerdFont-$style.ttf" \
+      || { echo "  couldn't download the font — the prompt works without icons via CLAUDELINE_ASCII=1"; break; }
+  done
+  [[ -f "$FONT_DIR/MesloLGSNerdFont-Regular.ttf" ]] && echo "  installed to ~/Library/Fonts"
+fi
+
+# Terminal.app: switch every profile to the font so icons render right away.
+if [[ "${TERM_PROGRAM:-}" == "Apple_Terminal" && -f "$FONT_DIR/MesloLGSNerdFont-Regular.ttf" ]]; then
+  if osascript -e 'tell application "Terminal"' -e 'repeat with s in settings sets' \
+               -e 'set font name of s to "MesloLGSNF-Regular"' -e 'end repeat' -e 'end tell' >/dev/null 2>&1; then
+    echo "  Terminal.app profiles now use MesloLGS Nerd Font"
+  fi
+elif [[ "${TERM_PROGRAM:-}" == "iTerm.app" ]]; then
+  echo "  iTerm2: Settings → Profiles → Text → Font → MesloLGS Nerd Font"
 fi
 
 step "Hooking into $ZSHRC"
@@ -70,12 +84,8 @@ step "Done"
 cat <<'EOF'
 
   Next:
-    1. Set your terminal font to "MesloLGS Nerd Font"
-         Terminal.app: Settings → Profiles → Text → Font
-         iTerm2:       Settings → Profiles → Text → Font
-    2. Open a new terminal tab (or run: exec zsh)
-    3. claudeline login     sign in with your Claude account
-    4. claudeline           open the coding agent (/login, /model, /provider, /help)
+    1. Open a new terminal window (the font applies there)
+    2. claudeline           open the coding agent — sign in, /connect, /model, type / for commands
        claudeline status    account, limits, usage
        cc                   pick a project and open Claude Code in it
 EOF
